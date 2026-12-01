@@ -299,7 +299,7 @@ python -m runtime.dsl.run \
 
 ### 3.2 location
 
-```json
+```text
 "location": "ngx_http_rewrite_handler"
 
 "location": {"module": "libpd_brotli.so", "symbol": "WriteRingBuffer",

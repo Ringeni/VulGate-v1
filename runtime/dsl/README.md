@@ -53,7 +53,7 @@ BLOCK 时调用者收到的返回值（例如 `-9`、`400`、`500`）。`return_
 
 `location` 的四种写法：
 
-```json
+```text
 "location": "ngx_http_rewrite_handler"
 
 "location": {"module": "libpd_brotli.so", "symbol": "WriteRingBuffer",
