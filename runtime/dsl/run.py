@@ -32,10 +32,20 @@ def main() -> int:
     patch = dsl_parser.load(args.dsl)
     if args.check:
         print(json.dumps({'dsl': str(args.dsl), 'backend': 'vm',
-                          'mounts': [mount.__dict__ for mount in patch.mounts],
-                          'actions': {name: action.__dict__
+                          'mounts': [{'id': mount.id, 'module': mount.module,
+                                      'symbol': mount.symbol, 'args': mount.args,
+                                      'return_type': mount.return_type,
+                                      'nature': mount.nature,
+                                      'location_kind': mount.location_kind,
+                                      'caller': mount.caller, 'callee': mount.callee,
+                                      'offset': mount.offset,
+                                      'fields': list(mount.field_names),
+                                      'locals': sorted(mount.local_recipes)}
+                                     for mount in patch.mounts],
+                          'actions': {name: {'return_type': action.return_type,
+                                            'value': action.value, 'errno': action.errno}
                                       for name, action in patch.actions.items()}},
-                         ensure_ascii=False))
+                         ensure_ascii=False, default=str))
         return 0
     result = vm_run.install(args.dsl, args.pid, args.spawn, args.bridge_dir,
                             args.duration, spawn=args.spawn is not None)
