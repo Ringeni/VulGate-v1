@@ -26,18 +26,15 @@ int main(void) { return local_target(1); }
                     reason='offset resolution needs Linux nm')
 def test_resolve_local_symbol_offset(tmp_path: Path) -> None:
     binary = _local_binary(tmp_path)
-    patch = parser.parse('''
-action REJECT:
-{
-    return_type: int
-    return: -1
-}
-
-mount local:
-{
-    location: symbol="local_target", args=[int], return=int
-    nature: intercept
-    behavior: { if (true) { return block("REJECT"); } }
+    patch = parser.parse('''{
+  "mounts": [
+    {
+      "id": "local",
+      "location": "local_target",
+      "type": "intercept",
+      "behavior": "int local(int a0) { if (true) return -1; }"
+    }
+  ]
 }
 ''')
     assert patch.mounts[0].offset is None
@@ -50,18 +47,15 @@ mount local:
                     reason='offset resolution needs Linux nm')
 def test_resolve_keeps_explicit_offset(tmp_path: Path) -> None:
     binary = _local_binary(tmp_path)
-    patch = parser.parse('''
-action REJECT:
-{
-    return_type: int
-    return: -1
-}
-
-mount local:
-{
-    location: symbol="local_target", offset=0x1234, args=[int], return=int
-    nature: intercept
-    behavior: { if (true) { return block("REJECT"); } }
+    patch = parser.parse('''{
+  "mounts": [
+    {
+      "id": "local",
+      "location": {"symbol": "local_target", "offset": 4660},
+      "type": "intercept",
+      "behavior": "int local(int a0) { if (true) return -1; }"
+    }
+  ]
 }
 ''')
     resolve.resolve_patch(patch, executable=binary)

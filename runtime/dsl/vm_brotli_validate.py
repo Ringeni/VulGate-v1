@@ -19,7 +19,7 @@ from runtime.dsl import vm_run  # noqa: E402
 
 def main() -> int:
     import frida
-    dsl_path = ROOT / 'runtime' / 'dsl' / 'patches' / 'CVE-2026-111497.vg'
+    dsl_path = ROOT / 'runtime' / 'dsl' / 'patches' / 'CVE-2026-111497.json'
     fixture = Path(tempfile.mkdtemp(prefix='dsl-brotli-')) / 'brotli_fixture'
     subprocess.run(['gcc', '-O0', '-g', '-no-pie', '-rdynamic',
                     str(ROOT / 'tests' / 'workloads' / 'dsl' / 'brotli_fixture.c'),

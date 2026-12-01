@@ -1,0 +1,22 @@
+{
+  "maps": [
+    {
+      "name": "limits",
+      "capacity": 16
+    }
+  ],
+  "mounts": [
+    {
+      "id": "observe_loop",
+      "location": "observe_limit",
+      "type": "read",
+      "behavior": "void observe_loop(uint64_t a0, uint64_t a1) {\n    for (i = 0; i < 4; i++) {\n    limits[i] = 1;\n    }\n}"
+    },
+    {
+      "id": "check_loop",
+      "location": "target_fn",
+      "type": "intercept",
+      "behavior": "int check_loop(uint64_t a0, uint64_t a1) {\n    uint64_t present = map_present(limits, 3);\n    if (present != 0) {\n    return -73;\n    }\n}"
+    }
+  ]
+}

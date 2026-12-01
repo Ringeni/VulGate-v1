@@ -19,7 +19,7 @@ from runtime.dsl import vm_run  # noqa: E402
 
 def main() -> int:
     import frida
-    dsl_path = ROOT / 'runtime' / 'dsl' / 'patches' / 'CVE-2026-109618.vg'
+    dsl_path = ROOT / 'runtime' / 'dsl' / 'patches' / 'CVE-2026-109618.json'
     fixture = Path(tempfile.mkdtemp(prefix='dsl-php-')) / 'php_fixture'
     subprocess.run(['gcc', '-O0', '-g', '-no-pie', '-rdynamic',
                     str(ROOT / 'tests' / 'workloads' / 'dsl' / 'php_fixture.c'),

@@ -19,7 +19,7 @@ from runtime.dsl import vm_run  # noqa: E402
 
 def main() -> int:
     import frida
-    dsl_path = ROOT / 'tests' / 'workloads' / 'dsl' / 'callsite_demo.vg'
+    dsl_path = ROOT / 'tests' / 'workloads' / 'dsl' / 'callsite_demo.json'
     fixture = Path(tempfile.mkdtemp(prefix='dsl-callsite-')) / 'callsite_fixture'
     subprocess.run(['gcc', '-O0', '-g', '-no-pie', '-rdynamic',
                     str(ROOT / 'tests' / 'workloads' / 'dsl' / 'callsite_fixture.c'),

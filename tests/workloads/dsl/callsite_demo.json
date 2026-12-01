@@ -1,0 +1,25 @@
+{
+  "maps": [
+    {
+      "name": "limits",
+      "capacity": 16
+    }
+  ],
+  "mounts": [
+    {
+      "id": "observe_callsite",
+      "location": {
+        "caller": "caller",
+        "callee": "callee"
+      },
+      "type": "read",
+      "behavior": "int observe_callsite(void) {\n    limits[\"available_in\"] = available_in;\n}"
+    },
+    {
+      "id": "guard_callee",
+      "location": "callee",
+      "type": "intercept",
+      "behavior": "void guard_callee(uint64_t a0, uint64_t a1) {\n    uint64_t available_in = limits[\"available_in\"];\n    if (a1 > 50) {\n    return;\n    }\n}"
+    }
+  ]
+}

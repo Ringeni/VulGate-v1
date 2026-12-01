@@ -6,24 +6,15 @@ sys.path.insert(0, str(ROOT))
 
 from runtime.dsl import parser, vm  # noqa: E402
 
-SAMPLE = '''
-action REJECT:
-{
-    return_type: int
-    return: -73
-}
-
-mount sample:
-{
-    location: symbol="target_fn", args=[pointer, uint64], return=int
-    nature: intercept
-    behavior:
+SAMPLE = '''{
+  "mounts": [
     {
-        value["length"] = vg_read_u32(arg0 + 8);
-        if (value["length"] > 10) {
-            return block("REJECT");
-        }
+      "id": "sample",
+      "location": "target_fn",
+      "type": "intercept",
+      "behavior": "int sample(void *a0, uint64_t a1) {\\n    uint64_t length = vg_read_u32(a0 + 8);\\n    if (length > 10)\\n        return -73;\\n}"
     }
+  ]
 }
 '''
 
@@ -42,26 +33,27 @@ def test_generated_patches_compile_with_overrides() -> None:
               'alias': 1, 'flags': 32, 'previous': 1,
               'captures': 1, 'counter': 250,
               'remaining': 0, 'sample_present': 0}
-    for path in sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.vg')):
+    for path in sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.json')):
         if path.stem == 'CVE-2026-111497':
             continue
         patch = parser.load(path)
-        compiled = vm.compile_patch(patch, overrides=values)
+        addresses = {name: 1 for mount in patch.mounts for name in mount.global_names}
+        compiled = vm.compile_patch(patch, addresses, overrides=values)
         assert compiled.mounts
         assert all(mount.code for mount in compiled.mounts)
 
 
 def test_map_observer_compiles() -> None:
-    path = ROOT / 'tests' / 'workloads' / 'dsl' / 'map_demo.vg'
+    path = ROOT / 'tests' / 'workloads' / 'dsl' / 'map_demo.json'
     patch = parser.load(path)
     compiled = vm.compile_patch(patch, {})
-    assert [mount.nature for mount in compiled.mounts] == ['read_point', 'intercept']
+    assert [mount.nature for mount in compiled.mounts] == ['read', 'intercept']
     assert compiled.maps and compiled.maps[0]['id'] == 'limits'
     assert compiled.maps[0]['keys'] == {
         '0': 'very_long_variable_name_for_map_key',
     }
     assert compiled.mounts[0].action_id is None
-    assert compiled.mounts[1].action_id == 'REJECT'
+    assert compiled.mounts[1].action_id == 'check_limit'
 
 
 

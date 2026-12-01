@@ -63,9 +63,9 @@ def run_case(dsl_path: Path, expected: dict, fixture_source: Path) -> None:
 
 def main() -> int:
     fixture = ROOT / 'tests' / 'workloads' / 'dsl' / 'script_length_fixture.c'
-    run_case(ROOT / 'runtime' / 'dsl' / 'patches' / 'CVE-2026-93479.vg',
+    run_case(ROOT / 'runtime' / 'dsl' / 'patches' / 'CVE-2026-93479.json',
              {'enough': -1, 'too_long': -1, 'body_calls': 0}, fixture)
-    run_case(ROOT / 'runtime' / 'dsl' / 'patches_fine' / 'CVE-2026-93479.vg',
+    run_case(ROOT / 'runtime' / 'dsl' / 'patches_fine' / 'CVE-2026-93479.json',
              {'enough': 0, 'too_long': -1, 'body_calls': 1}, fixture)
     print('93479 official-granularity and fine variants passed')
     return 0

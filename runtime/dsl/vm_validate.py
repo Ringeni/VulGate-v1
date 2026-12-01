@@ -73,7 +73,7 @@ def main() -> int:
     directory = Path(tempfile.mkdtemp(prefix='dsl-vm-'))
     failures = []
     scenarios = []
-    paths = sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.vg'))
+    paths = sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.json'))
     if args.case:
         paths = [path for path in paths if path.stem in set(args.case)]
     for path in paths:

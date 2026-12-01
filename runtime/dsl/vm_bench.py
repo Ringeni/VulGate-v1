@@ -215,7 +215,7 @@ def main() -> int:
     parser.add_argument('--json', type=Path, default=None)
     args = parser.parse_args()
     directory = Path(tempfile.mkdtemp(prefix='dsl-bench-'))
-    paths = sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.vg'))
+    paths = sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.json'))
     if args.case:
         paths = [path for path in paths if path.stem in set(args.case)]
     rows = []

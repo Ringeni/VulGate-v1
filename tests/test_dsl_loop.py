@@ -9,7 +9,7 @@ from runtime.dsl import parser, vm  # noqa: E402
 
 
 def test_compile_bounded_loop_demo() -> None:
-    patch = parser.load(ROOT / 'tests' / 'workloads' / 'dsl' / 'loop_demo.vg')
+    patch = parser.load(ROOT / 'tests' / 'workloads' / 'dsl' / 'loop_demo.json')
     compiled = vm.compile_patch(patch, {})
     assert len(compiled.mounts) == 2
     code = compiled.mounts[0].code
@@ -19,31 +19,16 @@ def test_compile_bounded_loop_demo() -> None:
 
 
 def test_loop_bound_is_capped() -> None:
-    text = '''
-map m:
-{
-    capacity: 16
-}
-
-action REJECT:
-{
-    return_type: int
-    return: -1
-}
-
-mount bad:
-{
-    location: symbol="target_fn", args=[uint64], return=int
-    nature: intercept
-    behavior:
+    text = '''{
+  "maps": [{"name": "m", "capacity": 16}],
+  "mounts": [
     {
-        for (i = 0; i < 257; i++) {
-            map["m"][i] = 1;
-        }
-        if (true) {
-            return block("REJECT");
-        }
+      "id": "bad",
+      "location": "target_fn",
+      "type": "intercept",
+      "behavior": "int bad(uint64_t a0) {\\n    for (int i = 0; i < 257; i++) {\\n        m[i] = 1;\\n    }\\n    if (true)\\n        return -1;\\n}"
     }
+  ]
 }
 '''
     try:

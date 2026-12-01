@@ -18,22 +18,15 @@ from runtime.dsl import resolve as dsl_resolve  # noqa: E402
 from runtime.dsl import vm as dsl_vm  # noqa: E402
 from runtime.dsl import vm_run  # noqa: E402
 
-PATCH = '''action BLOCK:
-{
-    return_type: void
-    return: 0
-}
-
-mount target:
-{
-    location: symbol="target", args=[uint64], return=void
-    nature: intercept
-    behavior:
+PATCH = '''{
+  "mounts": [
     {
-        if (true) {
-            return block("BLOCK");
-        }
+      "id": "target",
+      "location": "target",
+      "type": "intercept",
+      "behavior": "void target(uint64_t a0) { if (true) return; }"
     }
+  ]
 }
 '''
 
@@ -102,7 +95,7 @@ def main() -> int:
     fixture = directory / 'thread_fixture'
     subprocess.run(['gcc', '-O0', '-g', '-rdynamic', '-pthread', str(source),
                     '-o', str(fixture)], check=True)
-    dsl_path = directory / 'target_block.vg'
+    dsl_path = directory / 'target_block.json'
     dsl_path.write_text(PATCH, encoding='utf-8')
     patch = dsl_parser.load(dsl_path)
     loops = 20000

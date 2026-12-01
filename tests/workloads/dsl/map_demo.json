@@ -1,0 +1,22 @@
+{
+  "maps": [
+    {
+      "name": "limits",
+      "capacity": 16
+    }
+  ],
+  "mounts": [
+    {
+      "id": "observe_limit",
+      "location": "observe_limit",
+      "type": "read",
+      "behavior": "void observe_limit(uint64_t a0, uint64_t a1) {\n    limits[a0] = a1;\n    limits[\"very_long_variable_name_for_map_key\"] = a1;\n}"
+    },
+    {
+      "id": "check_limit",
+      "location": "target_fn",
+      "type": "intercept",
+      "behavior": "int check_limit(uint64_t a0, uint64_t a1) {\n    uint64_t present = map_present(limits, a0);\n    if (present != 0 && a1 > (map_take(limits, a0))) {\n    return -73;\n    }\n}"
+    }
+  ]
+}
