@@ -83,7 +83,7 @@ def _script(patch: dsl_parser.PatchSpec, compiled: dsl_vm.VMPatch,
 const bridge = Module.load(%s);
 const create = new NativeFunction(bridge.getExportByName('vg_program_create'), 'pointer', ['pointer', 'uint']);
 const run = new NativeFunction(bridge.getExportByName('vg_run_with_maps'), 'int',
-    ['pointer', 'pointer', 'pointer', 'uint', 'pointer', 'uint', 'pointer']);
+    ['pointer', 'pointer', 'pointer', 'pointer', 'uint', 'pointer']);
 const mapCreate = new NativeFunction(bridge.getExportByName('vg_map_pool_create'), 'pointer', ['uint', 'uint']);
 const mapGet = new NativeFunction(bridge.getExportByName('vg_map_pool_get'), 'int', ['pointer', 'uint', 'uint64', 'pointer']);
 const VG_MAP_INFO = %s;
@@ -157,7 +157,7 @@ function vg_install() {
             return;
           }
           try {
-            VG_RUN[spec.id] = run(handle, args, regs, 4096, VG_MAP_POOL, VG_MAP_INFO.count, stats);
+            VG_RUN[spec.id] = run(handle, args, regs, VG_MAP_POOL, VG_MAP_INFO.count, stats);
           } catch (error) {
             VG_RUN[spec.id] = 'run-error: ' + error;
           }
@@ -172,7 +172,7 @@ function vg_install() {
       VG_HITS[spec.id] = (VG_HITS[spec.id] || 0) + 1;
       const values = Array.prototype.slice.call(arguments);
       vg_fill(args, values);
-      const decision = run(handle, args, regs, 4096, VG_MAP_POOL, VG_MAP_INFO.count, stats);
+      const decision = run(handle, args, regs, VG_MAP_POOL, VG_MAP_INFO.count, stats);
       VG_RUN[spec.id] = decision;
       if (decision === 1) return spec.action;
       return original.apply(null, values);

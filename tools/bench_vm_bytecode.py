@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
 from runtime.dsl import parser as dsl_parser
 from runtime.dsl import validate20
 from runtime.dsl import vm as dsl_vm
+from runtime.frida.build import libebpf_objects
 
 LOOPS = 1_000_000
 
@@ -21,10 +22,14 @@ LOOPS = 1_000_000
 def main() -> int:
     directory = Path(tempfile.mkdtemp(prefix='vm-bytecode-'))
     harness = directory / 'bench_vm'
-    subprocess.run(['gcc', '-O2', '-I', str(ROOT), '-I', str(ROOT / 'runtime'), str(ROOT / 'tools' / 'bench_vm_bytecode.c'),
-                    str(ROOT / 'runtime' / 'vm.c'), str(ROOT / 'runtime' / 'user' / 'safe_mem.c'), '-o', str(harness)], check=True)
+    objects = libebpf_objects('gcc', directory)
+    subprocess.run(['gcc', '-O2', '-I', str(ROOT), '-I', str(ROOT / 'runtime'),
+                    '-I', str(ROOT / 'third_party' / 'libebpf' / 'include'),
+                    str(ROOT / 'tools' / 'bench_vm_bytecode.c'),
+                    str(ROOT / 'runtime' / 'vm.c'),
+                    *objects, '-o', str(harness)], check=True)
     rows = []
-    for path in sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.vg')):
+    for path in sorted((ROOT / 'runtime' / 'dsl' / 'patches').glob('*.json')):
         case_id = path.stem
         if case_id == 'CVE-2026-111497':
             continue

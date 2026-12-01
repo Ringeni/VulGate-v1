@@ -36,17 +36,13 @@ int main(int argc, char **argv)
     fclose(file);
 
     shadow_program program;
-    if (shadow_program_init(data, (size_t)size, &program) != 0 ||
-        shadow_program_validate(&program) != 0) {
+    if (shadow_program_init(data, (size_t)size, &program) != 0) {
         fprintf(stderr, "invalid program\n");
         return 2;
     }
     shadow_ctx ctx;
-    shadow_policy policy;
     shadow_stats stats;
     shadow_ctx_init(&ctx);
-    shadow_policy_init(&policy);
-    policy.step_limit = 4096;
     memset(&stats, 0, sizeof(stats));
     for (int index = 3; index < argc && index - 3 < SHADOW_MAX_ARGS; index++) {
         ctx.args[index - 3] = strtoull(argv[index], NULL, 0);
@@ -55,7 +51,7 @@ int main(int argc, char **argv)
     unsigned long long start = now_ns();
     shadow_decision decision = SHADOW_VM_ERROR;
     for (unsigned long long index = 0; index < loops; index++) {
-        decision = run_ebpf_vm(&ctx, &program, &policy, &stats);
+        decision = run_ebpf_vm(&ctx, &program, &stats);
     }
     unsigned long long elapsed = now_ns() - start;
     printf("{\"ns_per_run\": %.2f, \"decision\": %d, \"instructions\": %llu, "

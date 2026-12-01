@@ -1,7 +1,8 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef __KERNEL__
-#define ebpf_jit_fn libebpf_jit_fn
 #include "libebpf.h"
-#undef ebpf_jit_fn
 #endif
 #include "autoshield.h"
 
@@ -15,6 +16,15 @@ typedef unsigned long shadow_uintptr;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#else
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 typedef uintptr_t shadow_uintptr;
 #endif
 
@@ -135,30 +145,28 @@ void shadow_ctx_init(shadow_ctx *ctx)
     }
 }
 
-void shadow_policy_init(shadow_policy *policy)
+int safe_read(void *dst, const void *src, size_t len)
 {
-    if (!policy) {
-        return;
-    }
-    policy->step_limit = SHADOW_DEFAULT_STEP_LIMIT;
-    policy->unknown_mode = SHADOW_UNKNOWN_BLOCK;
-    policy->block_return = SHADOW_BLOCK_RETURN;
-}
-
-const char *shadow_decision_name(shadow_decision decision)
-{
-    switch (decision) {
-    case SHADOW_PASS:
-        return "PASS";
-    case SHADOW_BLOCK:
-        return "BLOCK";
-    case SHADOW_UNKNOWN:
-        return "UNKNOWN";
-    case SHADOW_VM_ERROR:
-        return "VM_ERROR";
-    default:
-        return "INVALID";
-    }
+    if (!dst || !src)
+        return -1;
+#ifdef __KERNEL__
+    (void)len;
+    return -1;
+#elif defined(_WIN32)
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), src, dst, len, &copied) &&
+           copied == len ? 0 : -1;
+#elif defined(__APPLE__)
+    mach_vm_size_t copied = 0;
+    kern_return_t rc = mach_vm_read_overwrite(mach_task_self(),
+        (mach_vm_address_t)(uintptr_t)src, len,
+        (mach_vm_address_t)(uintptr_t)dst, &copied);
+    return rc == KERN_SUCCESS && copied == len ? 0 : -1;
+#else
+    struct iovec local = {dst, len};
+    struct iovec remote = {(void *)src, len};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)len ? 0 : -1;
+#endif
 }
 
 int shadow_program_init(const void *data, size_t size, shadow_program *program)
@@ -533,7 +541,6 @@ void shadow_program_release_runtime(shadow_program *program)
 
 static shadow_decision run_ebpf_interpreter(const shadow_ctx *ctx,
                                             const shadow_program *program,
-                                            const shadow_policy *policy,
                                             shadow_stats *stats)
 {
     shadow_u64 scratch[SHADOW_MAX_SCRATCH];
@@ -545,7 +552,6 @@ static shadow_decision run_ebpf_interpreter(const shadow_ctx *ctx,
     int ephemeral = 0;
     int rc;
 
-    (void)policy;
     if (!ctx || !program || !program->insns || program->len == 0)
         return SHADOW_VM_ERROR;
     if (stats) memset(stats, 0, sizeof(*stats));
@@ -571,12 +577,10 @@ static shadow_decision run_ebpf_interpreter(const shadow_ctx *ctx,
 #else
 static shadow_decision run_ebpf_interpreter(const shadow_ctx *ctx,
                                             const shadow_program *program,
-                                            const shadow_policy *policy,
                                             shadow_stats *stats)
 {
     (void)ctx;
     (void)program;
-    (void)policy;
     (void)stats;
     return SHADOW_VM_ERROR;
 }
@@ -588,11 +592,7 @@ void shadow_program_release_runtime(shadow_program *program)
 #endif
 shadow_decision run_ebpf_vm(const shadow_ctx *ctx,
                             const shadow_program *program,
-                            const shadow_policy *policy,
                             shadow_stats *stats)
 {
-    if (program && program->jit_entry) {
-        return program->jit_entry(ctx, program, policy, stats);
-    }
-    return run_ebpf_interpreter(ctx, program, policy, stats);
+    return run_ebpf_interpreter(ctx, program, stats);
 }
