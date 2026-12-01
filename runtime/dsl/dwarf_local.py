@@ -47,7 +47,7 @@ def _reg_name(index: int) -> str:
     return names[index] if index < len(names) else 'r' + str(index)
 
 
-def _parse_expr(data: bytes) -> dict:
+def _parse_expr(data: bytes, frame_base: dict | None = None) -> dict:
     stack: list[dict] = []
     index = 0
     while index < len(data):
@@ -61,7 +61,9 @@ def _parse_expr(data: bytes) -> dict:
                           'offset': offset, 'deref': 0})
         elif opcode == 0x91:  # DW_OP_fbreg
             offset, index = _sleb(data, index)
-            stack.append({'kind': 'memory', 'base': 'rbp', 'offset': offset, 'deref': 0})
+            base = (frame_base or {}).get('base', 'rbp')
+            bias = int((frame_base or {}).get('bias', 0))
+            stack.append({'kind': 'memory', 'base': base, 'offset': offset + bias, 'deref': 0})
         elif opcode == 0x06:  # DW_OP_deref
             if not stack:
                 raise ResolveError('DWARF deref without value')
@@ -148,6 +150,63 @@ def _type_size(dwarf, die, depth: int = 0) -> int:
     return 8
 
 
+def _text_bytes(elf, address: int, size: int) -> bytes:
+    for section in elf.iter_sections():
+        start = section['sh_addr']
+        if start <= address < start + section['sh_size']:
+            data = section.data()
+            offset = address - start
+            return data[offset:offset + size]
+    return b''
+
+
+def _frame_bias(elf, low_pc: int) -> dict:
+    """Return how the CFA relates to a register we can read at a callsite."""
+    code = _text_bytes(elf, low_pc, 64)
+    index = 0
+    if code[:4] == b'\xf3\x0f\x1e\xfa':
+        index = 4
+    if code[index:index + 1] == b'\x55' and code[index + 1:index + 4] == b'\x48\x89\xe5':
+        return {'base': 'rbp', 'bias': 16}
+    bias = 8
+    while index < len(code):
+        byte = code[index]
+        if 0x50 <= byte <= 0x57:
+            index += 1
+            continue
+        if byte == 0x41 and index + 1 < len(code) and 0x50 <= code[index + 1] <= 0x57:
+            index += 2
+            continue
+        if code[index:index + 2] == b'\x48\x83\xec' and index + 3 < len(code):
+            return {'base': 'rsp', 'bias': bias + code[index + 3]}
+        if code[index:index + 3] == b'\x48\x81\xec' and index + 7 <= len(code):
+            return {'base': 'rsp', 'bias': bias + struct.unpack('<I', code[index + 3:index + 7])[0]}
+        break
+    return {'base': 'rbp', 'bias': 16}
+
+
+def _frame_base_of(elf, dwarf, subprogram, frame_bases: dict) -> dict:
+    key = subprogram.attributes.get('DW_AT_low_pc')
+    key = key.value if key is not None else id(subprogram)
+    if key in frame_bases:
+        return frame_bases[key]
+    result = {'base': 'rbp', 'bias': 0}
+    expr = subprogram.attributes.get('DW_AT_frame_base')
+    data = bytes(expr.value) if expr is not None and expr.form == 'DW_FORM_exprloc' else b''
+    if data[:1] == b'\x9c':
+        low = subprogram.attributes.get('DW_AT_low_pc')
+        if low is not None:
+            result = _frame_bias(elf, low.value)
+    elif data and 0x50 <= data[0] <= 0x6F:
+        low = subprogram.attributes.get('DW_AT_low_pc')
+        result = {'base': _reg_name(data[0] - 0x50), 'bias': 0}
+    elif data and 0x70 <= data[0] <= 0x8F:
+        offset, _ = _sleb(data, 1)
+        result = {'base': _reg_name(data[0] - 0x70), 'bias': offset}
+    frame_bases[key] = result
+    return result
+
+
 def resolve_local(binary: Path, caller: str, variable: str,
                   pc: int | None = None) -> dict:
     try:
@@ -170,7 +229,7 @@ def resolve_local(binary: Path, caller: str, variable: str,
                     if location.form != 'DW_FORM_exprloc':
                         raise ResolveError('unsupported DWARF location form: ' + location.form)
                     data = bytes(location.value)
-                    recipe = _parse_expr(data)
+                    recipe = _parse_expr(data, _frame_base_of(elf, dwarf, die, {}))
                     recipe['size'] = _type_size(dwarf, child)
                     return recipe
     raise ResolveError('variable not found in DWARF: ' + caller + ':' + variable)
