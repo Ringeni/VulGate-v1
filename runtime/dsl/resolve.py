@@ -114,7 +114,7 @@ def resolve_patch(patch: dsl_parser.PatchSpec, pid: int | None = None,
                 raise ValueError(str(error)) from error
             mount.module = module_name
             if mount.location_kind == 'callsite':
-                names = __import__('re').findall(r'local\("([^"]+)"\)', mount.body)
+                names = list(mount.local_names)
                 bias = frida_symbols.load_bias(path) or 0
                 pc = base + mount.offset
                 for name in names:
@@ -124,7 +124,7 @@ def resolve_patch(patch: dsl_parser.PatchSpec, pid: int | None = None,
                     except dwarf_local.ResolveError as error:
                         raise ValueError(str(error)) from error
             continue
-        if mount.caller and 'local("' in mount.body:
+        if mount.caller and mount.local_names:
             info = module_base(pid, mount.module, executable)
             if info is None:
                 raise ValueError('cannot find module for caller locals')
@@ -135,7 +135,7 @@ def resolve_patch(patch: dsl_parser.PatchSpec, pid: int | None = None,
             except dsl_x86.ResolveError as error:
                 raise ValueError(str(error)) from error
             pc = base + callsite
-            for name in __import__('re').findall(r'local\("([^"]+)"\)', mount.body):
+            for name in mount.local_names:
                 try:
                     mount.local_recipes[name] = dwarf_local.resolve_local(
                         path, mount.caller, name, pc)

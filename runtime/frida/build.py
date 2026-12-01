@@ -11,6 +11,35 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
+LIBEBPF_RELATIVE = (
+    'third_party/libebpf/src/libebpf.c',
+    'third_party/libebpf/src/libebpf_vm.c',
+    'third_party/libebpf/src/libebpf_vm_verify.c',
+    'third_party/libebpf/src/libebpf_execution.c',
+    'third_party/libebpf/src/libebpf_map_hash.c',
+    'third_party/libebpf/src/libebpf_map_array.c',
+    'third_party/libebpf/src/libebpf_map_ringbuf.c',
+    'third_party/libebpf/src/utils/hashmap.c',
+)
+
+
+def libebpf_objects(cc: str, output: Path) -> list[str]:
+    output.mkdir(parents=True, exist_ok=True)
+    include = ROOT / 'third_party' / 'libebpf' / 'include'
+    src = ROOT / 'third_party' / 'libebpf' / 'src'
+    flags = [cc, '-std=gnu11', '-O2', '-g', '-D_GNU_SOURCE']
+    if platform.system() == 'Windows':
+        flags.append('-I' + str(ROOT / 'runtime' / 'win32'))
+    flags += ['-I' + str(include), '-I' + str(src), '-c']
+    if platform.system() != 'Windows':
+        flags.append('-fPIC')
+    objects = []
+    for relative in LIBEBPF_RELATIVE:
+        source = ROOT / relative
+        obj = output / (source.stem + '.o')
+        subprocess.run(flags + [str(source), '-o', str(obj)], check=True)
+        objects.append(str(obj))
+    return objects
 
 
 def build(output: Path, cc: str | None = None) -> dict:
@@ -24,14 +53,16 @@ def build(output: Path, cc: str | None = None) -> dict:
     system = platform.system()
     extension = {'Windows': '.dll', 'Linux': '.so', 'Darwin': '.dylib'}[system]
     bridge = output / ('vulgate_frida' + extension)
+    objects = libebpf_objects(cc, output)
     flags = [cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-g',
-             '-I' + str(ROOT / 'runtime'), '-I' + str(ROOT / 'runtime' / 'frida')]
+             '-I' + str(ROOT / 'runtime'), '-I' + str(ROOT / 'runtime' / 'frida'),
+             '-I' + str(ROOT / 'third_party' / 'libebpf' / 'include')]
     if system != 'Windows':
         flags += ['-fPIC', '-fvisibility=hidden']
     command = flags + [('-dynamiclib' if system == 'Darwin' else '-shared'),
                        str(ROOT / 'runtime/frida/bridge.c'),
-                       str(ROOT / 'runtime/frida/state.c'),
                        str(ROOT / 'runtime/vm.c'),
+                       *objects,
                        '-o', str(bridge)]
     subprocess.run(command, check=True)
     report = {'platform': platform.platform(), 'machine': platform.machine(),

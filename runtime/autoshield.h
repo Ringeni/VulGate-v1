@@ -48,19 +48,16 @@ typedef int64_t shadow_s64;
 
 #define SHADOW_MAX_MAPS 8
 
-typedef struct shadow_map_entry {
-    shadow_u64 key;
-    shadow_u64 value;
-    shadow_u8 used;
-} shadow_map_entry;
-
 typedef struct shadow_map {
     shadow_u32 capacity;
     shadow_u32 count;
-    shadow_map_entry *entries;
+    void *backend;
+    int backend_id;
+    int owns_backend;
 } shadow_map;
 
-int shadow_map_init(shadow_map *map, shadow_map_entry *entries, shadow_u32 capacity);
+int shadow_map_init(shadow_map *map, shadow_u32 capacity);
+void shadow_map_release(shadow_map *map);
 int shadow_map_get(const shadow_map *map, shadow_u64 key, shadow_u64 *value);
 int shadow_map_set(shadow_map *map, shadow_u64 key, shadow_u64 value);
 int shadow_map_present(const shadow_map *map, shadow_u64 key);
@@ -143,13 +140,13 @@ void shadow_ctx_init(shadow_ctx *ctx);
 void shadow_policy_init(shadow_policy *policy);
 
 int shadow_program_init(const void *data, size_t size, shadow_program *program);
-int shadow_program_validate(const shadow_program *program);
-int shadow_program_max_steps(const shadow_program *program, shadow_u64 *out_steps);
 
 #ifndef __KERNEL__
 int shadow_program_load(const char *path, shadow_program *program);
 void shadow_program_free(shadow_program *program);
 #endif
+
+void shadow_program_release_runtime(shadow_program *program);
 
 shadow_decision run_ebpf_vm(const shadow_ctx *ctx,
                             const shadow_program *program,

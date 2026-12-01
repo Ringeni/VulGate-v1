@@ -5,7 +5,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
@@ -30,7 +29,7 @@ def _bridge(output: Path) -> Path:
 def _global_names(patch: dsl_parser.PatchSpec) -> list[str]:
     names = []
     for mount in patch.mounts:
-        for name in re.findall(r'global\("([^"]+)"\)', mount.body):
+        for name in mount.global_names:
             if name not in names:
                 names.append(name)
     return names
@@ -143,7 +142,7 @@ function vg_install() {
     const args = Memory.alloc(6 * 8);
     const regs = Memory.alloc(16 * 8);
     const stats = Memory.alloc(64);
-    if (spec.nature === 'read_point') {
+    if (spec.nature === 'read') {
       Interceptor.attach(ptr(spec.target), {
         onEnter: function(callArgs) {
           VG_HITS[spec.id] = (VG_HITS[spec.id] || 0) + 1;

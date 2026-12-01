@@ -1,7 +1,7 @@
 """Generate DSL patch files for the 20 declarative CVE cases.
 
 Input:  build/declarative20-specs/{cases/*/patch.yaml, app_profiles/*.yaml}
-Output: runtime/dsl/patches/<case>.vg
+Output: runtime/dsl/patches/<case>.json
 
 This converter is intentionally one-way (spec -> DSL).  The DSL is the patch
 input consumed by the DSL→VM compiler; the original YAML remains available
@@ -72,7 +72,7 @@ def _read_expr(selector: dict, profile: dict) -> str:
     if 'constant' in selector:
         return str(int(selector['constant']))
     if 'arg' in selector:
-        base = f'arg{int(selector["arg"])}'
+        base = f'a{int(selector["arg"])}'
         reads = selector.get('reads') or []
         if not reads and selector.get('type'):
             kind = selector['type']
@@ -116,11 +116,8 @@ def _read_expr(selector: dict, profile: dict) -> str:
 
 def _convert_expression(expr: str, selector_names: list[str], profile: dict,
                         include_value: bool = True) -> str:
+    del selector_names, include_value
     text = str(expr)
-    if include_value:
-        for name in sorted(selector_names, key=len, reverse=True):
-            text = __import__('re').sub(rf'\b{__import__("re").escape(name)}\b',
-                                         f'value["{name}"]', text)
     text = __import__('re').sub(r'\band\b', '&&', text)
     text = __import__('re').sub(r'\bor\b', '||', text)
     text = __import__('re').sub(r'\bnot\b', '!', text)
@@ -137,186 +134,182 @@ def _convert_expression(expr: str, selector_names: list[str], profile: dict,
     return text
 
 
-def _action_block(name: str, action: dict) -> str:
+def _json_return(action: dict):
     kind = action.get('kind', 'return_int')
-    if kind == 'return_null':
-        return_type, value = 'pointer', 'null'
-    elif kind == 'return_void':
-        return_type, value = 'void', '0'
-    elif kind == 'return_string':
-        return_type, value = 'string', json.dumps(str(action.get('value', '')))
-    elif kind in ('return_float', 'return_double'):
-        return_type = 'float' if kind == 'return_float' else 'double'
-        value = repr(float(action.get('value', 0)))
-    elif kind == 'return_int64':
-        return_type, value = 'int64', str(int(action.get('value', 0)))
-    else:
-        return_type, value = 'int', str(int(action.get('value', 0)))
-    lines = [f'action {name}:', '{', f'    return_type: {return_type}', f'    return: {value}']
-    if action.get('errno') is not None:
-        lines.append(f'    errno: {int(action["errno"])}')
-    lines.append('}')
-    return '\n'.join(lines)
+    if kind in ('return_null', 'return_void'):
+        return None
+    if kind == 'return_string':
+        return str(action.get('value', ''))
+    if kind in ('return_float', 'return_double'):
+        return float(action.get('value', 0))
+    return int(action.get('value', 0))
 
 
-RETURN_ONLY_OVERRIDES = {
-    'CVE-2026-111497': """map current_input:
-{
-    capacity: 64
-}
+def _c_return(action: dict) -> str:
+    value = _json_return(action)
+    if action.get('kind') == 'return_void' or value is None and action.get('kind') == 'return_void':
+        return 'return;'
+    if value is None:
+        return 'return NULL;'
+    if isinstance(value, str):
+        return 'return ' + json.dumps(value) + ';'
+    return 'return ' + str(value) + ';'
 
-action BROTLI_REFILL_FATAL:
-{
-    return_type: int
-    return: -9
-}
 
-mount before_refill:
-{
-    location: callsite(module="libpd_brotli.so", caller="BrotliDecoderDecompressStream", callee="WriteRingBuffer")
-    nature: read_point
-    behavior:
-    {
-        map["current_input"][arg0] = local("available_in");
-    }
-}
+def _c_type(kind: str) -> str:
+    return {
+        'int': 'int', 'uint': 'unsigned int', 'int64': 'int64_t', 'uint64': 'uint64_t',
+        'pointer': 'void *', 'void': 'void', 'float': 'float', 'double': 'double',
+    }.get(kind, kind)
 
-mount refill_capacity:
-{
-    location: module="libpd_brotli.so", symbol="WriteRingBuffer", args=[pointer, pointer, pointer, pointer, int], return=int
-    nature: intercept
-    behavior:
-    {
-        value["remaining"] = vg_read_s32(arg0 + 132);
-        value["occupied"] = vg_read_u64(arg0 + 80);
-        value["capacity"] = 8;
-        value["next_in"] = vg_read_pointer(arg0 + 24);
-        value["last_in"] = vg_read_pointer(arg0 + 40);
-        value["sample_present"] = map_present("current_input", arg0);
-        value["available_in"] = map_take("current_input", arg0);
-        if (value["remaining"] <= 2147483647 &&
-            (value["sample_present"] == 0 || value["occupied"] > value["capacity"] ||
-             value["last_in"] < value["next_in"] ||
-             (value["occupied"] == 0 && value["last_in"] - value["next_in"] > value["capacity"]) ||
-             (value["occupied"] > 0 && value["occupied"] == value["capacity"] &&
-              value["last_in"] > value["next_in"] && value["available_in"] > 0))) {
-            return block("BROTLI_REFILL_FATAL");
+
+def _signature(name: str, arg_types: list[str], return_type: str) -> str:
+    params = ', '.join(f'{_c_type(kind)} a{index}' for index, kind in enumerate(arg_types)) or 'void'
+    return f'{_c_type(return_type)} {name}({params})'
+
+
+def _location(guard: dict):
+    module = guard.get('module')
+    symbol = guard.get('function')
+    if module:
+        return {'module': module, 'symbol': symbol}
+    return symbol
+
+
+def _behavior(guard: dict, action: dict, profile: dict) -> str:
+    names = list((guard.get('selectors') or {}).keys())
+    lines = []
+    inline = {}
+    for name, selector in (guard.get('selectors') or {}).items():
+        expr = _read_expr(selector, profile)
+        if 'map_take' in expr or 'map_get' in expr:
+            inline[name] = '(' + expr + ')'
+        else:
+            lines.append(f'    uint64_t {name} = {expr};')
+            inline[name] = name
+    for read in guard.get('map_reads') or []:
+        key = f'a{int(read.get("key_arg", 0))}'
+        map_name = read['map']
+        into = read.get('into')
+        if into:
+            expr = f'map_get({map_name}, {key})'
+            inline[into] = '(' + expr + ')'
+            names.append(into)
+        present = read.get('present_into')
+        if present:
+            lines.append(f'    uint64_t {present} = map_present({map_name}, {key});')
+            inline[present] = present
+            names.append(present)
+    condition = _convert_expression(guard.get('expression', 'True'), names, profile)
+    for name, expr in inline.items():
+        condition = __import__('re').sub(rf'\b{name}\b', expr if expr.startswith('(') else name, condition)
+    leaf = ''.join(char if char.isalnum() or char == '_' else '_' for char in str(guard.get('id') or guard.get('function')))
+    lines.append(f'    if ({condition})')
+    lines.append('        ' + _c_return(action))
+    return _signature(leaf, guard.get('arg_types') or [], guard.get('return_type', 'int')) + ' {\n' + '\n'.join(lines) + '\n}'
+
+
+def _document_from_yaml(case_dir: Path, specs_root: Path) -> dict:
+    patch = yaml.safe_load((case_dir / 'patch.yaml').read_text(encoding='utf-8'))
+    vuln = yaml.safe_load((case_dir / 'vuln.yaml').read_text(encoding='utf-8'))
+    application = vuln.get('application')
+    profile = yaml.safe_load((specs_root / 'app_profiles' / f'{application}.yaml').read_text(encoding='utf-8'))
+    catalog = profile.get('action_catalog') or {}
+    mounts = []
+    for guard in patch.get('guards') or []:
+        action_id = guard.get('action_id')
+        if action_id not in catalog:
+            raise ValueError(f'{case_dir.name}: action missing from profile: {action_id}')
+        action = catalog[action_id]
+        item = {
+            'id': f'{case_dir.name}/{guard["id"]}',
+            'location': _location(guard),
+            'type': 'intercept',
+            'behavior': _behavior(guard, action, profile),
         }
-    }
-}
-""",
-    'CVE-2026-93479': """action NGX_SCRIPT_EXIT_INT_ERROR:
-{
-    return_type: int64
-    return: -1
-}
+        if action.get('errno') is not None:
+            item['errno'] = int(action['errno'])
+        mounts.append(item)
+    return {'mounts': mounts}
 
-mount CVE-2026-93479/ngx_http_script_check_length:
-{
-    location: symbol="ngx_http_script_check_length", args=[pointer, uint64], return=int64
-    nature: intercept
-    behavior:
-    {
-        value["length"] = arg1;
-        if (value["length"] != 0) {
-            return block("NGX_SCRIPT_EXIT_INT_ERROR");
-        }
-    }
-}
-""",
-    'CVE-2026-42945': """action REWRITE_BLOCK:
-{
-    return_type: int64
-    return: 500
-}
 
-mount CVE-2026-42945/ngx_http_rewrite_handler:
-{
-    location: symbol="ngx_http_rewrite_handler", args=[pointer], return=int64
-    nature: intercept
-    behavior:
-    {
-        if (true) {
-            return block("REWRITE_BLOCK");
-        }
-    }
-}
-""",
-    'CVE-2026-9256': """action REWRITE_BLOCK:
-{
-    return_type: int64
-    return: 500
-}
-
-mount CVE-2026-9256/ngx_http_rewrite_handler:
-{
-    location: symbol="ngx_http_rewrite_handler", args=[pointer], return=int64
-    nature: intercept
-    behavior:
-    {
-        if (true) {
-            return block("REWRITE_BLOCK");
-        }
-    }
-}
-""",
+RETURN_ONLY = {
+    'CVE-2026-111497': {
+        'maps': [{'name': 'current_input', 'capacity': 64}],
+        'mounts': [
+            {
+                'id': 'before_refill',
+                'location': {
+                    'module': 'libpd_brotli.so',
+                    'caller': 'BrotliDecoderDecompressStream',
+                    'callee': 'WriteRingBuffer',
+                },
+                'type': 'read',
+                'behavior': 'int before_refill(uint64_t a0) {\n    current_input[a0] = available_in;\n}',
+            },
+            {
+                'id': 'refill_capacity',
+                'location': {'module': 'libpd_brotli.so', 'symbol': 'WriteRingBuffer'},
+                'type': 'intercept',
+                'behavior': (
+                    'int refill_capacity(void * a0, void * a1, void * a2, void * a3, int a4) {\n'
+                    '    uint64_t remaining = vg_read_s32(a0 + 132);\n'
+                    '    uint64_t occupied = vg_read_u64(a0 + 80);\n'
+                    '    uint64_t capacity = 8;\n'
+                    '    uint64_t next_in = vg_read_pointer(a0 + 24);\n'
+                    '    uint64_t last_in = vg_read_pointer(a0 + 40);\n'
+                    '    uint64_t sample_present = map_present(current_input, a0);\n'
+                    '    if (remaining <= 2147483647 &&\n'
+                    '    (sample_present == 0 || occupied > capacity ||\n'
+                    '    last_in < next_in ||\n'
+                    '    (occupied == 0 && last_in - next_in > capacity) ||\n'
+                    '    (occupied > 0 && occupied == capacity &&\n'
+                    '    last_in > next_in && (map_take(current_input, a0)) > 0))) {\n'
+                    '    return -9;\n'
+                    '    }\n}'
+                ),
+            },
+        ],
+    },
+    'CVE-2026-93479': {
+        'mounts': [{
+            'id': 'CVE-2026-93479/ngx_http_script_check_length',
+            'location': 'ngx_http_script_check_length',
+            'type': 'intercept',
+            'behavior': (
+                'int64_t ngx_http_script_check_length(void * a0, uint64_t a1) {\n'
+                '    uint64_t length = a1;\n'
+                '    if (length != 0) {\n'
+                '    return -1;\n'
+                '    }\n}'
+            ),
+        }],
+    },
+    'CVE-2026-42945': {
+        'mounts': [{
+            'id': 'CVE-2026-42945/ngx_http_rewrite_handler',
+            'location': 'ngx_http_rewrite_handler',
+            'type': 'intercept',
+            'behavior': 'int64_t ngx_http_rewrite_handler(void * a0) {\n    if (true) {\n    return 500;\n    }\n}',
+        }],
+    },
+    'CVE-2026-9256': {
+        'mounts': [{
+            'id': 'CVE-2026-9256/ngx_http_rewrite_handler',
+            'location': 'ngx_http_rewrite_handler',
+            'type': 'intercept',
+            'behavior': 'int64_t ngx_http_rewrite_handler(void * a0) {\n    if (true) {\n    return 500;\n    }\n}',
+        }],
+    },
 }
 
 
 def generate_case(case_dir: Path, specs_root: Path) -> tuple[str, str]:
-    if case_dir.name in RETURN_ONLY_OVERRIDES:
-        return case_dir.name, RETURN_ONLY_OVERRIDES[case_dir.name]
-    patch = yaml.safe_load((case_dir / 'patch.yaml').read_text(encoding='utf-8'))
-    vuln = yaml.safe_load((case_dir / 'vuln.yaml').read_text(encoding='utf-8'))
-    application = vuln.get('application')
-    profile_path = specs_root / 'app_profiles' / f'{application}.yaml'
-    profile = yaml.safe_load(profile_path.read_text(encoding='utf-8'))
-    action_catalog = profile.get('action_catalog') or {}
-    used_actions: dict[str, dict] = {}
-    for guard in patch.get('guards') or []:
-        action_id = guard.get('action_id')
-        if action_id and action_id not in used_actions:
-            if action_id not in action_catalog:
-                raise ValueError(f'{case_dir.name}: action missing from profile: {action_id}')
-            used_actions[action_id] = action_catalog[action_id]
-    chunks = [_action_block(name, action) for name, action in used_actions.items()]
-    for guard in patch.get('guards') or []:
-        selector_names = list((guard.get('selectors') or {}).keys())
-        for read in guard.get('map_reads') or []:
-            for key in ('into', 'present_into'):
-                if read.get(key):
-                    selector_names.append(read[key])
-        body_lines = []
-        for name, selector in (guard.get('selectors') or {}).items():
-            expr = _read_expr(selector, profile)
-            body_lines.append(f'    value["{name}"] = {expr};')
-        for read in guard.get('map_reads') or []:
-            into = read.get('into')
-            slot = int(read.get('slot', 0))
-            key = f'arg{int(read.get("key_arg", 0))}'
-            body_lines.append(f'    value["{into}"] = vg_map_get("{read["map"]}", {key}, {slot});')
-            present = read.get('present_into')
-            if present:
-                body_lines.append(f'    value["{present}"] = vg_map_present("{read["map"]}", {key});')
-        condition = _convert_expression(guard.get('expression', 'True'), selector_names, profile)
-        body_lines.append(f'    if ({condition}) {{')
-        body_lines.append(f'        return block("{guard["action_id"]}");')
-        body_lines.append('    }')
-        module = guard.get('module')
-        module_attr = f'module="{module}", ' if module else ''
-        location = (f'{module_attr}symbol="{guard["function"]}", '
-                    f'args=[{", ".join(guard.get("arg_types") or [])}], '
-                    f'return={guard.get("return_type", "int")}')
-        chunks.append(f'''mount {case_dir.name}/{guard["id"]}:
-{{
-    location: {location}
-    nature: intercept
-    behavior:
-    {{
-{chr(10).join(body_lines)}
-    }}
-}}''')
-    return case_dir.name, '\n\n'.join(chunks) + '\n'
+    if case_dir.name in RETURN_ONLY:
+        document = RETURN_ONLY[case_dir.name]
+    else:
+        document = _document_from_yaml(case_dir, specs_root)
+    return case_dir.name, json.dumps(document, indent=2) + '\n'
 
 
 def main() -> None:
@@ -326,10 +319,15 @@ def main() -> None:
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for case_dir in sorted((args.specs / 'cases').iterdir()):
+        if not case_dir.is_dir():
+            continue
         name, text = generate_case(case_dir, args.specs)
-        (args.out / f'{name}.vg').write_text(text, encoding='utf-8')
-        print(args.out / f'{name}.vg')
+        target = args.out / f'{name}.json'
+        target.write_text(text, encoding='utf-8')
+        print(target)
 
 
 if __name__ == '__main__':
     main()
+
+

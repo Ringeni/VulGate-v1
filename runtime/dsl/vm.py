@@ -1,16 +1,14 @@
-"""Compile the patch DSL to VulGate Shadow-VM bytecode.
+"""Compile a patch behavior C function to VulGate Shadow-VM bytecode.
 
-The DSL behavior accepted here is the subset used by the 20 quick-block
-patches: selector assignments (`value["x"] = ...;`) followed by one
-`if (<condition>) { return block("ACTION"); }`.  Expressions support
-argN, vg_read_* helpers, global("..."), arithmetic/bitwise/comparisons and
-boolean operators.  The resulting program is a normal `runtime/vm.c` program
-returning SHADOW_PASS/SHADOW_BLOCK.
+The behavior is the C subset accepted by runtime.dsl.parser: declarations,
+assignments, map updates, if/else, a bounded for loop, and return. A return
+statement intercepts and supplies the caller-visible value. Falling off the
+end of the function lets the original function run. The program returns
+SHADOW_PASS or SHADOW_BLOCK.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import re
+from dataclasses import dataclass
 import struct
 
 from runtime.dsl import parser as dsl_parser
@@ -43,6 +41,8 @@ HELPER_MAP_SET = 9
 HELPER_MAP_GET = 10
 HELPER_MAP_PRESENT = 11
 HELPER_SET_REG = 13
+HELPER_SCRATCH_LOAD = 7
+HELPER_SCRATCH_STORE = 8
 OP_SUB_K64 = 0x17
 OP_JGT_K = 0x25
 MAX_LOOP_ITERATIONS = 256
@@ -59,151 +59,8 @@ READ_HELPERS = {
     'vg_read_s64': HELPER_READ_U64,
 }
 
-PRECEDENCE = {
-    '||': 1, '&&': 2, '|': 3, '^': 4, '&': 5,
-    '==': 6, '!=': 6, '<': 7, '<=': 7, '>': 7, '>=': 7,
-    '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10,
-}
-TOKEN = re.compile(r'''\s*(?:
-    (?P<number>0[xX][0-9a-fA-F]+|\d+)
-  | (?P<name>[A-Za-z_]\w*)
-  | (?P<string>"(?:\\.|[^"\\])*")
-  | (?P<op>==|!=|<=|>=|&&|\|\||<<|>>|[()\[\],+\-*/%&|^!<>~])
-)''', re.X)
-
-
 class ExprError(ValueError):
     pass
-
-
-class Parser:
-    def __init__(self, text: str):
-        self.text = text
-        self.tokens: list[tuple[str, str]] = []
-        position = 0
-        while position < len(text):
-            match = TOKEN.match(text, position)
-            if not match:
-                raise ExprError(f'cannot tokenize expression at {text[position:]!r}')
-            position = match.end()
-            kind = match.lastgroup
-            self.tokens.append((kind, match.group(kind)))
-        self.index = 0
-
-    def peek(self) -> tuple[str, str] | None:
-        return self.tokens[self.index] if self.index < len(self.tokens) else None
-
-    def take(self, value: str | None = None) -> tuple[str, str]:
-        token = self.peek()
-        if token is None:
-            raise ExprError('unexpected end of expression')
-        if value is not None and token[1] != value:
-            raise ExprError(f'expected {value!r}, got {token[1]!r}')
-        self.index += 1
-        return token
-
-    def parse(self):
-        expression = self.expression(0)
-        if self.peek() is not None:
-            raise ExprError(f'trailing token {self.peek()[1]!r}')
-        return expression
-
-    def expression(self, minimum: int):
-        left = self.unary()
-        while True:
-            token = self.peek()
-            if token is None or token[0] != 'op' or token[1] not in PRECEDENCE:
-                break
-            precedence = PRECEDENCE[token[1]]
-            if precedence < minimum:
-                break
-            operator = self.take()[1]
-            right = self.expression(precedence + 1)
-            left = ('bin', operator, left, right)
-        return left
-
-    def unary(self):
-        token = self.peek()
-        if token and token[1] in ('!', '-', '~'):
-            self.take()
-            return ('unary', token[1], self.unary())
-        return self.primary()
-
-    def primary(self):
-        kind, value = self.take()
-        if kind == 'number':
-            return ('const', int(value, 0))
-        if kind == 'string':
-            return ('string', value[1:-1])
-        if kind == 'name':
-            if value in ('true', 'false'):
-                return ('const', 1 if value == 'true' else 0)
-            if value.startswith('vg_read_'):
-                self.take('(')
-                argument = self.expression(0)
-                self.take(')')
-                if value not in READ_HELPERS:
-                    raise ExprError('unsupported read helper: ' + value)
-                return ('read', value, argument)
-            if value == 'global':
-                self.take('(')
-                _, name = self.take()
-                self.take(')')
-                return ('global', name.strip('"'))
-            if value == 'value':
-                self.take('[')
-                _, name = self.take()
-                self.take(']')
-                return ('sel', name.strip('"'))
-            if value == 'map':
-                self.take('[')
-                _, map_name = self.take()
-                self.take(']')
-                self.take('[')
-                key = self.expression(0)
-                self.take(']')
-                return ('mapget', map_name.strip('"'), key, False)
-            if value == 'map_take':
-                self.take('(')
-                _, map_name = self.take()
-                self.take(',')
-                key = self.expression(0)
-                self.take(')')
-                return ('mapget', map_name.strip('"'), key, True)
-            if value == 'map_present':
-                self.take('(')
-                _, map_name = self.take()
-                self.take(',')
-                key = self.expression(0)
-                self.take(')')
-                return ('mappresent', map_name.strip('"'), key)
-            if value == 'map_get':
-                self.take('(')
-                _, map_name = self.take()
-                self.take(',')
-                key = self.expression(0)
-                if self.peek() and self.peek()[1] == ',':
-                    self.take(',')
-                    self.take('consume')
-                    self.take('=')
-                    consume = self.expression(0)
-                    self.take(')')
-                    return ('mapget', map_name.strip('"'), key, True)
-                self.take(')')
-                return ('mapget', map_name.strip('"'), key, False)
-            if value == 'local':
-                self.take('(')
-                _, name = self.take()
-                self.take(')')
-                return ('local', name.strip('"'))
-            if re.fullmatch(r'arg\d+', value):
-                return ('arg', int(value[3:]))
-            return ('var', value)
-        if value == '(':
-            expression = self.expression(0)
-            self.take(')')
-            return expression
-        raise ExprError('unexpected token: ' + value)
 
 
 class Assembler:
@@ -270,6 +127,10 @@ class Compiler:
         self.local_slots = local_slots or {}
         self.vars: dict[str, int] = {}
         self.asm = Assembler()
+        self.scratch_next = 0
+        self.in_loop = False
+        self.read_point = False
+        self.action = None
 
     def value(self, node, dst: int = 6) -> None:
         kind = node[0]
@@ -317,9 +178,9 @@ class Compiler:
             self.asm.emit(OP_MOV_X64, dst, 0)
         elif kind == 'var':
             if node[1] not in self.vars:
-                raise ExprError('unknown loop variable: ' + node[1])
+                raise ExprError('unknown variable: ' + node[1])
             self.asm.emit(OP_MOV_K64, 1, imm=self.vars[node[1]])
-            self.asm.emit(OP_CALL, imm=HELPER_GET_REG)
+            self.asm.emit(OP_CALL, imm=HELPER_SCRATCH_LOAD)
             self.asm.emit(OP_MOV_X64, dst, 0)
         elif kind == 'read':
             self.value(node[2], 1)
@@ -420,71 +281,139 @@ class Compiler:
         self.asm.emit(OP_MOV_X64, 2, 9)
         self.asm.emit(OP_CALL, imm=HELPER_MAP_SET)
 
-    def compile_loop(self, variable: str, start: int, bound: int, body: str) -> None:
-        """Emit a verifier-bounded countdown loop.
+    def slot_for(self, name: str) -> int:
+        if name not in self.vars:
+            if self.scratch_next >= 32:
+                raise ExprError('too many local variables')
+            self.vars[name] = self.scratch_next
+            self.scratch_next += 1
+        return self.vars[name]
 
-        The emitted shape intentionally mirrors the loop pattern accepted by
-        runtime/vm.c's validate_bounded_backedge():
+    def scratch_store(self, slot: int, src: int) -> None:
+        self.asm.emit(OP_MOV_K64, 1, imm=slot)
+        self.asm.emit(OP_MOV_X64, 2, src)
+        self.asm.emit(OP_CALL, imm=HELPER_SCRATCH_STORE)
 
-            <set loop variable>
-            MOV  r15, count
-        L:  <body, does not modify r15>
-            <increment loop variable>
-            SUB  r15, 1
-            JGT  r15, 0, L
+    def store_named(self, name: str, expr) -> None:
+        slot = self.slot_for(name)
+        if name in self.overrides:
+            self.asm.const(6, int(self.overrides[name]))
+        else:
+            self.value(expr, 6)
+        self.scratch_store(slot, 6)
 
-        count must be a positive compile-time constant.
-        """
+    def compile_return(self, expr) -> None:
+        if self.read_point:
+            raise ExprError('a read function cannot return')
+        self._check_return(expr)
+        self.asm.emit(OP_MOV_K64, 0, imm=1)
+        self.asm.emit(OP_EXIT)
+
+    def _check_return(self, expr) -> None:
+        action = self.action
+        if action is None:
+            raise ExprError('intercept is missing a return value')
+        if action.return_type == 'void':
+            if expr is None or expr == ('const', 0):
+                return
+            raise ExprError('void function must use return;')
+        if expr is None:
+            raise ExprError('return needs a value')
+        if action.return_type == 'string':
+            if expr[0] != 'string' or expr[1] != action.value:
+                raise ExprError('return value does not match the mount return')
+            return
+        if action.value is None:
+            if expr != ('const', 0):
+                raise ExprError('return value does not match null')
+            return
+        if expr[0] != 'const' or int(expr[1]) != int(action.value):
+            raise ExprError('return value does not match the mount return')
+
+    def compile_if(self, condition, then, other) -> bool:
+        yes = self.asm.label('yes')
+        no = self.asm.label('no')
+        end = self.asm.label('end')
+        self.condition(condition, yes, no)
+        self.asm.mark(yes)
+        then_exits = self.compile_stmt(then)
+        if not then_exits:
+            self.asm.jump(end)
+        self.asm.mark(no)
+        if other is None:
+            self.asm.mark(end)
+            return False
+        else_exits = self.compile_stmt(other)
+        if not else_exits:
+            self.asm.jump(end)
+        self.asm.mark(end)
+        return then_exits and else_exits
+
+    def compile_for(self, variable: str, start: int, bound: int, body) -> None:
         count = bound - start
         if start < 0 or count < 1 or count > MAX_LOOP_ITERATIONS:
             raise ExprError('loop bound must be a constant in 1..%d' %
                             MAX_LOOP_ITERATIONS)
-        if variable in self.vars:
+        if self.in_loop:
             raise ExprError('nested loops are not supported: ' + variable)
-        if any(slot in (10, 14) for slot in self.local_slots.values()):
-            raise ExprError('local slot collides with loop temporary registers')
-        variable_slot = 14
-        counter_slot = 10
-        self.asm.emit(OP_MOV_K64, 1, imm=variable_slot)
-        self.asm.emit(OP_MOV_K64, 2, imm=start)
-        self.asm.emit(OP_CALL, imm=HELPER_SET_REG)
-        self.asm.const(counter_slot, count)
+        slot = self.slot_for(variable)
+        self.asm.const(6, start)
+        self.scratch_store(slot, 6)
+        self.asm.const(4, count)
         target = self.asm.label('loop')
         self.asm.mark(target)
-        previous = self.vars.get(variable)
-        self.vars[variable] = variable_slot
+        self.in_loop = True
         try:
-            for match in re.finditer(
-                    r'map\["([^"]+)"\]\[(.+?)\]\s*=\s*(.+?);',
-                    body, re.S):
-                map_name, key_expression, value_expression = match.groups()
-                self.map_set(map_name, Parser(key_expression).parse(),
-                             Parser(value_expression).parse())
+            self.compile_stmt(body)
         finally:
-            if previous is None:
-                self.vars.pop(variable, None)
-            else:
-                self.vars[variable] = previous
-        self.asm.emit(OP_MOV_K64, 1, imm=variable_slot)
-        self.asm.emit(OP_CALL, imm=HELPER_GET_REG)
+            self.in_loop = False
+        self.asm.emit(OP_MOV_K64, 1, imm=slot)
+        self.asm.emit(OP_CALL, imm=HELPER_SCRATCH_LOAD)
         self.asm.emit(OP_MOV_X64, 2, 0)
         self.asm.emit(OP_MOV_K64, 8, imm=1)
         self.asm.emit(OP_ADD_X64, 2, 8)
-        self.asm.emit(OP_MOV_K64, 1, imm=variable_slot)
-        self.asm.emit(OP_CALL, imm=HELPER_SET_REG)
-        self.asm.emit(OP_SUB_K64, counter_slot, imm=1)
-        self.asm.emit(OP_JGT_K, counter_slot, imm=0, target=target)
+        self.asm.emit(OP_MOV_K64, 1, imm=slot)
+        self.asm.emit(OP_CALL, imm=HELPER_SCRATCH_STORE)
+        self.asm.emit(OP_SUB_K64, 4, imm=1)
+        self.asm.emit(OP_JGT_K, 4, imm=0, target=target)
 
-    def compile(self, condition) -> bytes:
-        block = self.asm.label('block')
-        passed = self.asm.label('pass')
-        self.condition(condition, block, passed)
-        self.asm.mark(passed)
-        self.asm.emit(OP_MOV_K64, 0, imm=0)
-        self.asm.emit(OP_EXIT)
-        self.asm.mark(block)
-        self.asm.emit(OP_MOV_K64, 0, imm=1)
-        self.asm.emit(OP_EXIT)
+    def compile_stmt(self, stmt) -> bool:
+        kind = stmt[0]
+        if kind == 'block':
+            exited = False
+            for item in stmt[1]:
+                if exited:
+                    break
+                exited = self.compile_stmt(item)
+            return exited
+        if kind in ('decl', 'assign'):
+            self.store_named(stmt[1], stmt[2])
+            return False
+        if kind == 'mapset':
+            self.map_set(stmt[1], stmt[2], stmt[3])
+            return False
+        if kind == 'if':
+            return self.compile_if(stmt[1], stmt[2], stmt[3])
+        if kind == 'for':
+            self.compile_for(stmt[1], stmt[2], stmt[3], stmt[4])
+            return False
+        if kind == 'return':
+            self.compile_return(stmt[1])
+            return True
+        if kind == 'expr':
+            self.value(stmt[1], 6)
+            return False
+        raise ExprError('unsupported statement: ' + kind)
+
+    def compile_body(self, statements) -> bytes:
+        exited = False
+        for stmt in statements:
+            if exited:
+                break
+            exited = self.compile_stmt(stmt)
+        if not exited:
+            self.asm.emit(OP_MOV_K64, 0, imm=0)
+            self.asm.emit(OP_EXIT)
         return self.asm.finalize()
 
 
@@ -534,46 +463,6 @@ class MapState:
                 for name in self.order]
 
 
-LOOP_PATTERN = re.compile(
-    r'for\s*\(\s*(\w+)\s*=\s*(\d+)\s*;\s*\1\s*<\s*(\d+)\s*;'
-    r'\s*\1\s*\+\+\s*\)\s*\{(.*?)\}', re.S)
-
-
-def _find_loops(body: str):
-    return [(match.group(1), int(match.group(2)), int(match.group(3)),
-             match.group(4)) for match in LOOP_PATTERN.finditer(body)]
-
-
-def _strip_loops(body: str) -> str:
-    return LOOP_PATTERN.sub('', body)
-
-
-def _extract(body: str) -> tuple[dict[str, str], str, str]:
-    selectors: dict[str, str] = {}
-    for line in body.splitlines():
-        match = re.match(r'\s*value\["([^"]+)"\]\s*=\s*(.+?);\s*$', line)
-        if match:
-            selectors[match.group(1)] = match.group(2)
-    match = re.search(
-        r'if\s*\((.*?)\)\s*\{\s*return\s+block\(\s*"([^"]+)"\s*\)\s*;?\s*\}',
-        body, re.S)
-    if not match:
-        raise ExprError('behavior needs if (...) { return block("ACTION"); }')
-    return selectors, match.group(1), match.group(2)
-
-
-def _extract_observer(body: str) -> list[tuple[str, str, str]]:
-    assignments = []
-    for line in body.splitlines():
-        match = re.match(
-            r'\s*map\["([^"]+)"\]\[(.+?)\]\s*=\s*(.+?);\s*$', line)
-        if match:
-            assignments.append((match.group(1), match.group(2), match.group(3)))
-    if not assignments:
-        raise ExprError('read_point behavior needs map["name"][key] = ...;')
-    return assignments
-
-
 def compile_patch(patch: dsl_parser.PatchSpec,
                   global_addresses: dict[str, int] | None = None,
                   overrides: dict[str, int] | None = None) -> VMPatch:
@@ -581,48 +470,21 @@ def compile_patch(patch: dsl_parser.PatchSpec,
     state = MapState(patch.maps)
     mounts: list[VMMount] = []
     for mount in patch.mounts:
-        read_point = mount.nature in ('\u8bfb\u53d6\u70b9', 'read_point')
-        nature = 'read_point' if read_point else 'intercept'
-        if read_point:
-            loops = _find_loops(mount.body)
-            remaining = _strip_loops(mount.body)
-            assignments = (_extract_observer(remaining) if 'map[' in remaining else [])
-            if not loops and not assignments:
-                raise ExprError('read_point behavior needs map assignment or for loop')
-            local_slots = {name: index for index, name in enumerate(mount.local_recipes)}
-            compiler = Compiler({}, global_addresses, overrides, state, local_slots)
-            for variable, start, bound, body in loops:
-                compiler.compile_loop(variable, start, bound, body)
-            for map_name, key_expression, expression in assignments:
-                compiler.map_set(map_name, Parser(key_expression).parse(),
-                                 Parser(expression).parse())
-            compiler.asm.emit(OP_MOV_K64, 0, imm=0)
-            compiler.asm.emit(OP_EXIT)
-            mounts.append(VMMount(mount.id, mount.module, mount.symbol, mount.offset,
-                                  list(mount.args), mount.return_type,
-                                  compiler.asm.finalize(), None, nature,
-                                  [{'name': name, 'slot': slot,
-                                    'recipe': mount.local_recipes[name]}
-                                   for name, slot in local_slots.items()]))
-            continue
-        loops = _find_loops(mount.body)
-        raw_selectors, condition_text, action_id = _extract(_strip_loops(mount.body))
-        selectors = {name: Parser(text).parse() for name, text in raw_selectors.items()}
-        condition = Parser(condition_text).parse()
+        if mount.function is None:
+            raise ExprError('mount has no behavior function: ' + mount.id)
+        read_point = mount.nature == 'read'
         local_slots = {name: index for index, name in enumerate(mount.local_recipes)}
-        compiler = Compiler(selectors, global_addresses, overrides, state,
-                            local_slots)
-        for variable, start, bound, body in loops:
-            compiler.compile_loop(variable, start, bound, body)
-        code = compiler.compile(condition)
-        mounts.append(VMMount(mount.id, mount.module, mount.symbol, mount.offset,
-                              list(mount.args), mount.return_type, code, action_id,
-                              nature,
-                              [{'name': name, 'slot': slot,
-                                'recipe': mount.local_recipes[name]}
-                               for name, slot in local_slots.items()]))
-        if action_id not in patch.actions:
-            raise ExprError('unknown action: ' + action_id)
+        compiler = Compiler({}, global_addresses, overrides, state, local_slots)
+        compiler.read_point = read_point
+        compiler.action = None if read_point else patch.actions.get(mount.id)
+        if not read_point and compiler.action is None:
+            raise ExprError('unknown action: ' + mount.id)
+        code = compiler.compile_body(mount.function.body)
+        mounts.append(VMMount(
+            mount.id, mount.module, mount.symbol, mount.offset, list(mount.args),
+            mount.return_type, code, None if read_point else mount.id, mount.nature,
+            [{'name': name, 'slot': slot, 'recipe': mount.local_recipes[name]}
+             for name, slot in local_slots.items()]))
     return VMPatch(mounts, dict(global_addresses), state.export())
 
 
