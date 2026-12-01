@@ -3,13 +3,13 @@
 VulGate-v1 的主链是：
 
 ```text
-DSL 补丁
+JSON DSL 补丁
   ↓ parser.py
-PatchSpec / MountSpec / ActionSpec
+PatchSpec / MountSpec（behavior 为 C 函数）
   ↓ vm.py
 Shadow VM 字节码
-  ↓ resolve.py + x86.py + dwarf_local.py
-绝对地址 / callsite / caller local
+  ↓ resolve.py + x86.py + dwarf_local.py + dwarf_types.py
+绝对地址 / callsite / caller local / 结构体成员偏移
   ↓ vm_run.py
 Frida bridge（vulgate_frida.so）
   ↓ Interceptor.attach / Interceptor.replace
@@ -30,11 +30,11 @@ Frida bridge（vulgate_frida.so）
 
 `runtime/dsl/parser.py`
 
-把 DSL 解析成：
+把 JSON 补丁解析成：
 
 ```text
 PatchSpec
-  actions: dict[str, ActionSpec]
+  actions: dict[str, ActionSpec]   # 由 behavior 的 return 常量推导
   maps:    dict[str, MapSpec]
   mounts:  list[MountSpec]
 ```
@@ -42,10 +42,10 @@ PatchSpec
 每个 mount 包含：
 
 ```text
-location / args / return_type
-nature: intercept | read_point
-body
-local_recipes
+id / location / args / return_type
+type: intercept | read            # 原 read_point
+behavior（C 函数 AST）
+global_names / local_names / field_names
 ```
 
 ### 1.2 编译
@@ -59,10 +59,11 @@ local_recipes
 ```text
 argN                 → GET_ARG
 global("sym")        → 安装期解析成绝对地址常量
+field("S","m")       → 安装期解析成成员字节偏移常量
 vg_read_u8/u16/u32/u64/pointer
                      → SAFE_READ_* helper
 算术 / 位运算         → ALU 指令
-map[...]             → MAP_SET / MAP_GET
+map_set/map_get      → MAP_SET / MAP_GET
 map_present(...)     → MAP_PRESENT
 map_take(...)        → MAP_GET + consume
 local("x")           → 从 caller frame 读取
@@ -75,8 +76,8 @@ if / == / != / < / <= / > / >= / && / || / !
   ↓
 条件分支 + block/pass 标签
 
-block("ACTION") → r0 = BLOCK, exit
-不返回          → r0 = PASS, exit
+return <常量>   → r0 = BLOCK, exit（常量即动作返回值）
+自然结束        → r0 = PASS, exit
 ```
 
 VM 的返回值：
@@ -99,7 +100,8 @@ SHADOW_VM_ERROR 3
 3. 把 module-relative offset 转成绝对地址；
 4. 解析 `global("...")`；
 5. 对 `callsite` / `line` 位置调用 `x86.py`；
-6. 对 `local()` 调用 `dwarf_local.py`。
+6. 对 `local()` 调用 `dwarf_local.py`；
+7. 对 `field("Struct","member")` 调用 `dwarf_types.py`，从目标 ELF 的 DWARF 取成员偏移。
 
 `runtime/dsl/x86.py` 当前只支持 x86-64：
 
@@ -136,7 +138,9 @@ DW_AT_location
   DW_OP_fbreg / DW_OP_reg / DW_OP_breg / DW_OP_const / deref
 ```
 
-当前支持 exprloc；loclist 还没有实现。
+`DW_OP_fbreg` 按子程序的 `DW_AT_frame_base` 换算：若 frame base 是
+`DW_OP_call_frame_cfa`，用序言推 CFA（`push rbp; mov rsp,rbp` → `rbp+16`，
+否则 `rsp + pushes + sub`）。当前支持 exprloc；loclist 还没有实现。
 
 ### 1.4 安装
 
@@ -181,7 +185,7 @@ shadow_ctx {
   maps / map_count;
 }
 
-run_ebpf_vm(ctx, program, policy, stats)
+run_ebpf_vm(ctx, program, stats)
 ```
 
 helper：
@@ -220,7 +224,7 @@ python -m runtime.frida.build
 
 ```sh
 python -m runtime.dsl.run \
-    --dsl runtime/dsl/patches/CVE-2026-42945.vg \
+    --dsl runtime/dsl/patches/CVE-2026-42945.json \
     --check
 ```
 
@@ -228,7 +232,7 @@ python -m runtime.dsl.run \
 
 ```sh
 python -m runtime.dsl.run \
-    --dsl runtime/dsl/patches/CVE-2026-42945.vg \
+    --dsl runtime/dsl/patches/CVE-2026-42945.json \
     --pid 1234 \
     --duration 30
 ```
@@ -237,7 +241,7 @@ python -m runtime.dsl.run \
 
 ```sh
 python -m runtime.dsl.run \
-    --dsl runtime/dsl/patches/CVE-2026-15176.vg \
+    --dsl runtime/dsl/patches/CVE-2026-15176.json \
     --spawn ./nginx \
     --duration 30
 ```
@@ -246,7 +250,7 @@ python -m runtime.dsl.run \
 
 ```sh
 python -m runtime.dsl.run \
-    --dsl patch.vg \
+    --dsl patch.json \
     --pid 1234 \
     --bridge-dir build/frida-vm
 ```
@@ -261,248 +265,160 @@ python -m runtime.dsl.run \
 
 ## 3. DSL 功能与格式
 
-### 3.1 action
+### 3.1 补丁结构
 
-```text
-action REJECT:
+一个补丁是一个 JSON 文件，`mounts` 为挂载点数组：
+
+```json
 {
-    return_type: int64
-    return: -1
-}
-```
-
-支持字段：
-
-```text
-return_type
-return
-errno（可选）
-```
-
-`return_type` 支持：
-
-```text
-pointer / int / uint / int64 / uint64 / void / string
-```
-
-当前 VM 只读，不支持 action writes。
-
-### 3.2 mount
-
-```text
-mount CVE-2026-27654/ngx_http_dav_copy_move_handler:
-{
-    location: symbol="ngx_http_dav_copy_move_handler",
-              args=[pointer],
-              return=int64
-    nature: intercept
-    behavior:
+  "mounts": [
     {
-        if (true) {
-            return block("NGX_HTTP_405_RETURN");
-        }
+      "id": "CVE-2026-15176/ngx_http_map_uri_to_path",
+      "location": {
+        "symbol": "ngx_http_map_uri_to_path",
+        "args": ["pointer", "pointer", "pointer", "uint64"],
+        "return": "pointer"
+      },
+      "type": "intercept",
+      "behavior": "int64_t guard(void * a0, void * a1, void * a2, uint64_t a3) {\n    if (a0 == 0) {\n        return 500;\n    }\n}"
     }
+  ]
 }
 ```
-
-字段：
 
 | 字段 | 说明 |
 |---|---|
-| `location` | `symbol` / `offset` / `callsite` / `line` / `address` |
-| `args` | 目标函数参数类型 |
-| `return` | 目标函数返回类型 |
-| `nature` | `intercept` 或 `read_point` |
-| `behavior` | VM 行为程序 |
+| `id` | 挂载点标识，同时是动作名；省略时用 behavior 的函数名 |
+| `location` | `symbol` / `{module, symbol, args, return}` / `callsite` / `line` / `offset` |
+| `type` | `intercept`（替换入口、可拦截）或 `read`（观测点、只写 map） |
+| `behavior` | C 函数；`return <常量>` 即拦截动作，自然结束即 PASS |
 
-### 3.3 行为语句
+**动作就是 behavior 的返回值**：所有 `return` 必须是同一个常量（例如 `-9`、
+`400`、`500`），BLOCK 时原函数不执行、调用者收到该常量。`return_type` 支持
+`void / int / uint / int64 / uint64 / pointer / string`；VM 只读，不支持 action writes。
 
-```text
-value["x"] = <expr>;
-map["name"][key] = <expr>;
-map_take("name", key);
-map_present("name", key);
-return block("ACTION");
+### 3.2 location
+
+```json
+"location": "ngx_http_rewrite_handler"
+
+"location": {"module": "libpd_brotli.so", "symbol": "WriteRingBuffer",
+              "args": ["pointer", "pointer", "pointer", "pointer", "int"],
+              "return": "int"}
+
+"location": {"module": "libpd_brotli.so",
+              "caller": "BrotliDecoderDecompressStream", "callee": "WriteRingBuffer"}
+
+"location": {"file": "decode.c", "line": 2426}
+
+"location": {"module": "libfoo.so", "offset": 2874}
 ```
 
-表达式支持：
+不写 `offset` 时由 `resolve.py` 从符号/调用点/源码行解析模块内偏移，再加 module base。
 
-```text
-argN
-global("symbol")
-vg_read_u8 / u16 / u32 / u64 / pointer / s32
-local("name")
-算术 + - * / %
-位运算 & | ^ << >>
-比较 == != < <= > >=
-逻辑 && || !
+### 3.3 behavior 语句与表达式
+
+behavior 是 C 函数体的子集：局部变量声明/赋值、`if/else`、固定上界 `for`、`return`，
+以及：
+
+```c
+arg0, arg1, ...                     // 目标函数实参
+vg_read_u8/u16/u32/u64/pointer(x)   // 安全读，失败返回 -1
+vg_read_s8/s16/s32/s64(x)           // 按宽度读，不做符号扩展
+global("symbol")                    // 安装期解析绝对地址
+field("Struct", "member")           // 安装期解析成员偏移（支持 "a.b" 嵌套）
+local("name")                       // caller 局部变量（DWARF）
+map_set / map_get / map_take / map_present
+m[key] = v;  x = m[key];            // map 的索引写法
 ```
+
+表达式支持算术、位运算、比较、逻辑和类型转换。**没有 `->` / `.`**：成员访问写成
+`base + field("Struct","member")`；指针跨层要拆成多步 `vg_read_pointer` + `field()`。
 
 ### 3.4 有界 for 循环
 
-支持固定上界的计数循环：
-
-```text
-for (i = 0; i < 4; i++) {
-    map["seen"][i] = 1;
-}
-```
-
-约束：
-
-- 上界必须是编译期常量；
-- `0 < 迭代次数 <= 256`；
-- 目前只支持 `i++`、从 0 开始；
-- 不支持嵌套循环；
-- 循环变量可用于 map key/表达式；
-- 循环体内目前支持 map 赋值，不支持任意局部变量/action writes。
-
-VM 侧不是简单展开，而是生成官方 eBPF 风格的有界后向跳转：
-
-```text
-<set loop var>
-MOV  r10, count
-L:  <body>
-    <increment loop var>
-    SUB  r10, 1
-    JGT  r10, 0, L
-```
-
-`runtime/vm.c` 的 `validate_bounded_backedge()` 会检查：
-
-- 初始化必须是合法常量；
-- 循环末尾必须是 `SUB 1` + `JGT 0`；
-- 循环体不能修改计数寄存器；
-- 只允许这一种受控后向跳转。
-
-VM 还有 `SHADOW_DEFAULT_STEP_LIMIT` 指令预算，作为第二层死循环保护。
-
-验证：
-
-```sh
-python -m runtime.dsl.vm_loop_validate
-```
-
-### 3.5 map / observer / caller local
-
-map 声明：
-
-```text
-map current_input:
-{
-    capacity: 64
-}
-```
-
-observer 只写 map，不阻断：
-
-```text
-mount observe:
-{
-    location: symbol="fn",
-              args=[pointer],
-              return=void
-    nature: read_point
-    behavior:
-    {
-        map["state"][arg0] = arg1;
+```c
+for (uint64_t i = 0; i < 64; i++) {
+    if (i < alias && vg_read_u8(base + i) == 63) {
+        found = 1;
     }
 }
 ```
 
-guard 读取同一 map：
+约束：上界是编译期常量、从 0 开始、`i++`、1..256 次、不支持嵌套循环；循环体可读写
+局部变量与 map。VM 生成有界后向跳转，不展开。
 
-```text
-value["seen"] = map_present("state", arg0);
-value["v"]    = map_take("state", arg0);
+### 3.5 `field()`：用字段名代替硬编码偏移
+
+```c
+uint64_t size = vg_read_u32(s + field("BrotliDecoderStateStruct", "ringbuffer_size"));
 ```
 
-`map_take` 是读取后删除；`map_present` 只判断存在。
-
-caller local：
+安装期由 `dwarf_types.py` 在目标 ELF 的 DWARF 中把 `(结构名, 成员路径)` 解析成字节
+偏移，写进 case IR 并编译成立即数。支持结构 tag 名与 typedef 名、点号嵌套：
 
 ```text
-map["current_input"][arg0] = local("available_in");
+field("BrotliDecoderStateStruct", "ringbuffer")     → 136
+field("BrotliDecoderStateStruct", "br.next_in")     → 24
+field("ngx_http_request_t", "uri.len")              → 856
 ```
 
-### 3.5 代表性的 observer patch：CVE-2026-111497
+结构不存在、成员不存在、位域、以及"指针/数组成员后面还要继续取成员"都会显式报错，
+不会静默读错字段。代价是目标必须带 DWARF。
 
-```text
-map current_input:
-{
-    capacity: 64
-}
+### 3.6 read point / map（可选）
 
-action BROTLI_REFILL_FATAL:
-{
-    return_type: int
-    return: -9
-}
+`read` 型挂载点用 `Interceptor.attach` 安装，只写 map；`intercept` 型可读同一 map：
 
-mount before_refill:
+```json
 {
-    location: callsite(
-        module="libpd_brotli.so",
-        caller="BrotliDecoderDecompressStream",
-        callee="WriteRingBuffer"
-    )
-    nature: read_point
-    behavior:
+  "maps": [{"name": "state", "capacity": 16}],
+  "mounts": [
     {
-        map["current_input"][arg0] = local("available_in");
+      "id": "observe",
+      "location": {"caller": "fn", "callee": "fn_inner"},
+      "type": "read",
+      "behavior": "int observe(uint64_t a0) {\n    state[a0] = arg1;\n}"
     }
-}
-
-mount refill_capacity:
-{
-    location: module="libpd_brotli.so",
-              symbol="WriteRingBuffer",
-              args=[pointer, pointer, pointer, pointer, int],
-              return=int
-    nature: intercept
-    behavior:
-    {
-        value["remaining"]  = vg_read_s32(arg0 + 132);
-        value["occupied"]   = vg_read_u64(arg0 + 80);
-        value["capacity"]   = 8;
-        value["next_in"]    = vg_read_pointer(arg0 + 24);
-        value["last_in"]    = vg_read_pointer(arg0 + 40);
-        value["sample_present"] = map_present("current_input", arg0);
-        value["available_in"]   = map_take("current_input", arg0);
-
-        if (value["remaining"] <= 2147483647 &&
-            (value["sample_present"] == 0 ||
-             value["occupied"] > value["capacity"] ||
-             value["last_in"] < value["next_in"] ||
-             (value["occupied"] == 0 &&
-              value["last_in"] - value["next_in"] > value["capacity"]) ||
-             (value["occupied"] > 0 &&
-              value["occupied"] == value["capacity"] &&
-              value["last_in"] > value["next_in"] &&
-              value["available_in"] > 0))) {
-            return block("BROTLI_REFILL_FATAL");
-        }
-    }
+  ]
 }
 ```
 
-这个例子覆盖：
+- observer 与 guard 共享 `vg_map_pool_create` 创建的 map；
+- 字符串 key 编译期映射成 u64，动态 key 直接用 `argN`；
+- `map_take` 读取后删除，`map_present` 只判存在；
+- map 是程序级全局，没有 thread-scoped 分片。
 
-- callsite observer；
-- caller local `available_in`；
-- 动态 u64 key `arg0`；
-- 程序级 map；
-- `map_present` / `map_take`；
-- guard 返回 int。
+**当前 20 个交付补丁都只用 intercept，不用 read point 和 map**：判定所需的字段全部
+来自被挂函数自身状态，单入口替换即可覆盖它的全部调用点。
 
-真实 brotli worker 上已验证：
+### 3.7 代表性补丁：CVE-2026-111497
+
+旧版用"callsite observer + map + 常量容量 8"建模，在真实库上环条件永远不成立；现在
+改为按 `WriteRingBuffer`/`UnwrittenBytes` 的真实字段与语义自洽判定：
+
+```json
+{
+  "mounts": [
+    {
+      "id": "refill_capacity",
+      "location": {"module": "libpd_brotli.so", "symbol": "WriteRingBuffer",
+                    "args": ["pointer", "pointer", "pointer", "pointer", "int"],
+                    "return": "int"},
+      "type": "intercept",
+      "behavior": "int64_t refill_capacity(void * s, void * available_out, void * next_out, void * total_out, int force) {\n    if (s == 0) {\n        return -9;\n    }\n    uint64_t rb = vg_read_pointer(s + field(\"BrotliDecoderStateStruct\", \"ringbuffer\"));\n    uint64_t size = vg_read_u32(s + field(\"BrotliDecoderStateStruct\", \"ringbuffer_size\"));\n    uint64_t mask = vg_read_u32(s + field(\"BrotliDecoderStateStruct\", \"ringbuffer_mask\"));\n    uint64_t pos = vg_read_u32(s + field(\"BrotliDecoderStateStruct\", \"pos\"));\n    uint64_t rounds = vg_read_u64(s + field(\"BrotliDecoderStateStruct\", \"rb_roundtrips\"));\n    uint64_t ppos = vg_read_u64(s + field(\"BrotliDecoderStateStruct\", \"partial_pos_out\"));\n    if (rb == 0 || size == 0) {\n        return -9;\n    }\n    if (mask + 1 != size) {\n        return -9;\n    }\n    uint64_t base = pos;\n    if (pos > size) {\n        base = size;\n    }\n    uint64_t produced = base + rounds * size;\n    if (produced < ppos) {\n        return -9;\n    }\n    uint64_t unwritten = produced - ppos;\n    uint64_t avail = 0;\n    if (available_out != 0) {\n        avail = vg_read_u64(available_out);\n    }\n    uint64_t n = unwritten;\n    if (avail < n) {\n        n = avail;\n    }\n    if ((ppos & mask) + n > size) {\n        return -9;\n    }\n}"
+    }
+  ]
+}
+```
+
+真实 `libpd_brotli.so` 上验证：
 
 ```text
-baseline: result=1, error=1, produced=352
-patched:  result=0, error=-9, produced=0
+正常流（两种调度）    基线 == 打补丁，67 次命中判定全为 PASS
+构造越界态（ppos 超前）基线 SIGSEGV，打补丁返回 -9 且进程存活
+合法态、非原 callsite  正常放行（不再 fail-closed 误拦）
 ```
-
----
 
 ## 4. 选用的 20 个漏洞补丁
 
@@ -511,7 +427,7 @@ patched:  result=0, error=-9, produced=0
 | # | 漏洞 | 应用 | 挂载函数 | 当前验证状态 |
 |---:|---|---|---|---|
 | 1 | CVE-2026-15176 | nginx | `ngx_http_map_uri_to_path` | 已验证：`/files/file.txt` 200 → 500 |
-| 2 | CVE-2026-27654 | nginx | `ngx_http_dav_copy_move_handler` | 已验证：DAV COPY 204 → 405 |
+| 2 | CVE-2026-27654 | nginx | `ngx_http_dav_copy_move_handler` | 已验证：DAV COPY 204 → 400（真实基线 SIGSEGV） |
 | 3 | CVE-2026-42055 | nginx | `ngx_http_proxy_v2_create_request` / `ngx_http_grpc_create_request` | 已验证：`/h2proxy`、`/grpc` 502 → 500 |
 | 4 | CVE-2026-42533 | nginx | `ngx_http_map_variable` | 已命中且 BLOCK 执行；HTTP 仍为 200（该返回 -1 未改变状态） |
 | 5 | CVE-2026-42945 | nginx | `ngx_http_rewrite_handler` | 已验证：BLOCK 500；PASS 变体 302 |
@@ -529,7 +445,7 @@ patched:  result=0, error=-9, produced=0
 | 17 | CVE-2026-97205 | nginx | `ngx_http_copy_filter` | 已验证触发：SSI + proxy_store + aio_write，run=1；HTTP 000（action -1 断流） |
 | 18 | CVE-2026-109618 | PHP | `rfc1867_post_handler` | 已验证：multipart 解析被阻断 |
 | 19 | CVE-2026-109619 | PHP | `php_session_rfc1867_callback` | 已验证：fresh session 下 files 正常、progress=false |
-| 20 | CVE-2026-111497 | brotli | callsite → `WriteRingBuffer` | 已验证：error=-9 |
+| 20 | CVE-2026-111497 | brotli | `WriteRingBuffer`（无 callsite observer） | 已验证：环不变量越界 → -9，正常流无差异 |
 
 说明：
 
@@ -537,7 +453,7 @@ patched:  result=0, error=-9, produced=0
 - 上表“已验证”只表示在当前真实应用路径上观察到了预期效果；
 - `93479` 仍未通过；
 - `109619` 在 fresh session 下已验证通过；
-- `93479` 的 coarse 替代版本在 `runtime/dsl/patches_alt/CVE-2026-93479-rewrite.vg`：
+- `93479` 的 coarse 替代版本在 `runtime/dsl/patches_alt/CVE-2026-93479-rewrite.json`：
   hook `ngx_http_rewrite_handler`，返回 500，不需要 action writes；已验证真实 nginx 500，但粒度比官方 check_length 条件粗；
 - 验证 109619 时必须使用新的 `PHPSESSID`（或开启 `session.upload_progress.cleanup`），否则会读到同一 session 上一次请求遗留的 progress，误判为未生效；
 - `60005` 已用 SSI set subrequest 触发 run=1，但 action -1 没有在 HTTP 层体现；
@@ -552,7 +468,7 @@ VM 只读，不支持 action writes，因此 3 个写依赖补丁改成 return-o
 CVE-2026-93479:
   ngx_http_script_check_length + length != 0
   return -1
-  另有 patches_fine/CVE-2026-93479.vg（end - pos < len）
+  另有 runtime/dsl/patches_fine/CVE-2026-93479.json（end - pos < len）
 
 CVE-2026-42945 / CVE-2026-9256:
   ngx_http_rewrite_handler
@@ -634,7 +550,7 @@ CLI 端到端安装（5 次）:
 /usr/bin/time -f '%e' \
   python -m runtime.dsl.run \
   --pid <pid> \
-  --dsl runtime/dsl/patches/CVE-2026-42945.vg \
+  --dsl runtime/dsl/patches/CVE-2026-42945.json \
   --duration 0.1
 ```
 
@@ -643,10 +559,14 @@ CLI 端到端安装（5 次）:
 ## 6. 当前限制
 
 - VM 只读，不支持 action writes；
-- `for` 只支持固定常量上界、从 0 开始、`i++`，不支持嵌套循环/while/任意局部变量；
+- 无 `->` / `.`；成员访问用 `field("Struct","member")`，指针跨层需多步 `vg_read_*`；
+- `field()` 不支持位域、匿名成员、数组下标；要求目标带 DWARF（strip 后解析失败）；
+- `for` 只支持固定常量上界、从 0 开始、`i++`、≤256 次，不支持嵌套循环/while；
 - callsite 目前只解析直接 `call`，PLT/内联调用有限；
 - 位置解析只适配 x86-64 Linux；
-- `local()` 只支持 DWARF exprloc，loclist 未实现；
+- `local()` 只支持 DWARF exprloc，loclist 未实现；`DW_OP_fbreg` 需要可解析的
+  `DW_AT_frame_base`（CFA 情形按序言推 `rbp+16` / `rsp+bias`）；
+- 决策返回值 0/1/2/3 中，当前安装器只把 1 当拦截，UNKNOWN/VM_ERROR 按放行处理；
 - map 是程序级全局，没有 thread-scoped 分片；
 - Frida 回调仍主要适合单线程路径；
 - 没有常驻 daemon / uninstall 子命令；
@@ -667,13 +587,16 @@ CLI 端到端安装（5 次）:
 
 ```text
 runtime/dsl/
-  parser.py          DSL 解析
+  parser.py          JSON DSL 解析（behavior 为 C 函数）
   vm.py              DSL → VM 字节码
-  resolve.py         符号/地址/global 解析
+  resolve.py         符号/地址/global/field/local 解析
   x86.py             x86-64 callsite/line 解析
-  dwarf_local.py     caller local 解析
+  dwarf_local.py     caller local 解析（含 frame base/CFA）
+  dwarf_types.py     结构体成员名 → 偏移（嵌套、typedef）
   vm_run.py          Frida 安装器
-  patches/           20 个 CVE DSL
+  patches/           20 个 CVE JSON 补丁
+  patches_alt/       93479 粗粒度替代版
+  patches_fine/      93479 细粒度版
 
 runtime/vm.c         Shadow VM
 runtime/frida/       Frida bridge/build/symbols
