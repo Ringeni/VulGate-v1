@@ -82,6 +82,8 @@ class MountSpec:
     local_recipes: dict = field(default_factory=dict)
     global_names: list[str] = field(default_factory=list)
     local_names: list[str] = field(default_factory=list)
+    field_names: list[tuple[str, str]] = field(default_factory=list)
+    field_offsets: dict[str, int] = field(default_factory=dict)
     function: CFunction | None = None
 
 
@@ -524,6 +526,10 @@ def _bind(expr, params: dict[str, int], declared: set[str], loop_vars: set[str],
             if symbol not in locals_out:
                 locals_out.append(symbol)
             return ('local', symbol)
+        if name == 'field':
+            if len(args) != 2 or args[0][0] != 'string' or args[1][0] != 'string':
+                raise DSLParseError('field("Struct", "member") needs two strings')
+            return ('field', args[0][1], args[1][1])
         if name.startswith('vg_read_'):
             if len(args) != 1:
                 raise DSLParseError(name + ' needs one argument')
@@ -579,6 +585,22 @@ def _bind_stmt(stmt, params, declared, loop_vars, maps, callsite, globals_out, l
         return ('expr', _bind(stmt[1], params, declared, loop_vars, maps, callsite,
                               globals_out, locals_out))
     raise DSLParseError('unsupported statement')
+
+
+def _collect_fields(node, found: list) -> None:
+    if not isinstance(node, tuple):
+        return
+    if node and node[0] == 'field':
+        item = (node[1], node[2])
+        if item not in found:
+            found.append(item)
+        return
+    for item in node[1:]:
+        if isinstance(item, tuple):
+            _collect_fields(item, found)
+        elif isinstance(item, list):
+            for sub in item:
+                _collect_fields(sub, found)
 
 
 def _bind_function(function: CFunction, callsite: bool, maps: set[str]) -> CFunction:
@@ -705,6 +727,8 @@ def _parse_mount(item: dict, maps: set[str]) -> tuple[MountSpec, ActionSpec | No
     module, symbol, kind, caller, callee, file_name, line, offset = _parse_location(
         location, function.name)
     function = _bind_function(function, kind == 'callsite', maps)
+    field_names: list = []
+    _collect_fields(('block', function.body), field_names)
     mount_id = item.get('id') or function.name
     errno = item.get('errno')
     if errno is not None:
@@ -716,7 +740,8 @@ def _parse_mount(item: dict, maps: set[str]) -> tuple[MountSpec, ActionSpec | No
         mount_id, module, symbol, [kind for kind, _name in function.params],
         function.return_type, nature, behavior, offset, kind, caller, callee,
         file_name, line, global_names=list(function.global_names),
-        local_names=list(function.local_names), function=function)
+        local_names=list(function.local_names),
+        field_names=field_names, function=function)
     return mount, action
 
 

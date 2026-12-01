@@ -1,4 +1,4 @@
-﻿"""Resolve missing `location.offset` values for a running or spawned target.
+"""Resolve missing `location.offset` values for a running or spawned target.
 
 DSL mounts normally name a symbol.  Exported symbols can be resolved by Frida
 at install time, but local/static symbols (common in nginx/httpd) are not in
@@ -21,6 +21,7 @@ from runtime.frida import symbols as frida_symbols  # noqa: E402
 from runtime.dsl import parser as dsl_parser  # noqa: E402
 from runtime.dsl import x86 as dsl_x86  # noqa: E402
 from runtime.dsl import dwarf_local  # noqa: E402
+from runtime.dsl import dwarf_types  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,12 @@ def resolve_patch(patch: dsl_parser.PatchSpec, pid: int | None = None,
         offset = _offset_for(Path(binary), mount.symbol, nm)
         if offset is None:
             continue
+        for struct_name, member_path in getattr(mount, 'field_names', []) or []:
+            try:
+                member = dwarf_types.member_offset(Path(binary), struct_name, member_path)
+            except dwarf_types.ResolveError as error:
+                raise ValueError(str(error)) from error
+            mount.field_offsets[struct_name + '::' + member_path] = member
         mount.offset = offset
         if mount.module:
             # If the module resolved to the main executable, leave module off

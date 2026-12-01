@@ -119,9 +119,11 @@ class Assembler:
 class Compiler:
     def __init__(self, selectors: dict[str, object], globals_: dict[str, int],
                  overrides: dict[str, int] | None = None, map_state=None,
-                 local_slots: dict[str, int] | None = None):
+                 local_slots: dict[str, int] | None = None,
+                 fields: dict[str, int] | None = None):
         self.selectors = selectors
         self.globals = globals_
+        self.fields = fields or {}
         self.overrides = overrides or {}
         self.map_state = map_state
         self.local_slots = local_slots or {}
@@ -151,6 +153,11 @@ class Compiler:
             if node[1] not in self.globals:
                 raise ExprError('global address not resolved: ' + node[1])
             self.asm.const(dst, self.globals[node[1]])
+        elif kind == 'field':
+            key = node[1] + '::' + node[2]
+            if key not in self.fields:
+                raise ExprError('field offset not resolved: ' + key)
+            self.asm.const(dst, int(self.fields[key]))
         elif kind == 'mapget':
             if self.map_state is None:
                 raise ExprError('map used without a map declaration')
@@ -465,8 +472,12 @@ class MapState:
 
 def compile_patch(patch: dsl_parser.PatchSpec,
                   global_addresses: dict[str, int] | None = None,
-                  overrides: dict[str, int] | None = None) -> VMPatch:
+                  overrides: dict[str, int] | None = None,
+                  field_offsets: dict[str, int] | None = None) -> VMPatch:
     global_addresses = global_addresses or {}
+    field_offsets = dict(field_offsets or {})
+    for mount in patch.mounts:
+        field_offsets.update(getattr(mount, 'field_offsets', {}) or {})
     state = MapState(patch.maps)
     mounts: list[VMMount] = []
     for mount in patch.mounts:
@@ -474,7 +485,8 @@ def compile_patch(patch: dsl_parser.PatchSpec,
             raise ExprError('mount has no behavior function: ' + mount.id)
         read_point = mount.nature == 'read'
         local_slots = {name: index for index, name in enumerate(mount.local_recipes)}
-        compiler = Compiler({}, global_addresses, overrides, state, local_slots)
+        compiler = Compiler({}, global_addresses, overrides, state, local_slots,
+                            field_offsets)
         compiler.read_point = read_point
         compiler.action = None if read_point else patch.actions.get(mount.id)
         if not read_point and compiler.action is None:
