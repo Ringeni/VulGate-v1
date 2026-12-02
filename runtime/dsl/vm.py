@@ -130,9 +130,40 @@ class Compiler:
         self.vars: dict[str, int] = {}
         self.asm = Assembler()
         self.scratch_next = 0
+        self.temp_depth = 0
         self.in_loop = False
         self.read_point = False
         self.action = None
+
+    def _tmp_slot(self) -> int:
+        """A scratch slot for an expression temporary, from the top down.
+
+        Locals grow from slot 0; expression temporaries grow from slot 31 so a
+        spilled operand cannot collide with a caller's variable.
+        """
+        slot = 31 - self.temp_depth
+        if slot <= self.scratch_next:
+            raise ExprError('expression too deeply nested')
+        self.temp_depth += 1
+        return slot
+
+    def _release_tmp(self) -> None:
+        self.temp_depth -= 1
+
+    def _operands(self, left, right) -> None:
+        """Evaluate left/right leaving them in r6/r7, clobbering neither.
+
+        Right is spilled first because compiling left may reuse r7 for its own
+        temporaries (and helper calls always clobber r1/r0).
+        """
+        self.value(right, 7)
+        slot = self._tmp_slot()
+        try:
+            self.scratch_store(slot, 7)
+            self.value(left, 6)
+            self.scratch_load(slot, 7)
+        finally:
+            self._release_tmp()
 
     def value(self, node, dst: int = 6) -> None:
         kind = node[0]
@@ -196,14 +227,17 @@ class Compiler:
         elif kind == 'unary':
             operator, operand = node[1], node[2]
             if operator == '-':
-                self.value(operand, dst)
-                self.asm.emit(OP_MOV_K64, 8, imm=0)
-                self.asm.emit(OP_SUB_X64, 8, dst)
-                self.asm.emit(OP_MOV_X64, dst, 8)
+                self.value(operand, 6)
+                self.asm.emit(OP_MOV_K64, 7, imm=0)
+                self.asm.emit(OP_SUB_X64, 7, 6)
+                if dst != 7:
+                    self.asm.emit(OP_MOV_X64, dst, 7)
             elif operator == '~':
-                self.value(operand, dst)
-                self.asm.const(8, 0xFFFFFFFFFFFFFFFF)
-                self.asm.emit(OP_XOR_X64, dst, 8)
+                self.value(operand, 6)
+                self.asm.const(7, 0xFFFFFFFFFFFFFFFF)
+                self.asm.emit(OP_XOR_X64, 6, 7)
+                if dst != 6:
+                    self.asm.emit(OP_MOV_X64, dst, 6)
             else:
                 self.condition(node, self.asm.label('true'), self.asm.label('false'))
         elif kind == 'bin':
@@ -215,8 +249,6 @@ class Compiler:
                 self.asm.const(dst, 1)
                 self.asm.jump(no)  # placeholder patched below? incorrect
             else:
-                self.value(left, dst)
-                self.value(right, 8)
                 opcode = {
                     '+': OP_ADD_X64, '-': OP_SUB_X64, '*': OP_MUL_X64,
                     '&': OP_AND_X64, '|': OP_OR_X64, '^': OP_XOR_X64,
@@ -224,7 +256,10 @@ class Compiler:
                 }.get(operator)
                 if opcode is None:
                     raise ExprError('unsupported operator: ' + operator)
-                self.asm.emit(opcode, dst, 8)
+                self._operands(left, right)
+                self.asm.emit(opcode, 6, 7)
+                if dst != 6:
+                    self.asm.emit(OP_MOV_X64, dst, 6)
         else:
             raise ExprError('unsupported expression node: ' + kind)
 
@@ -250,20 +285,19 @@ class Compiler:
             return
         if kind == 'bin' and node[1] in ('==', '!=', '<', '<=', '>', '>='):
             operator, left, right = node[1], node[2], node[3]
-            self.value(left, 6)
-            self.value(right, 8)
+            self._operands(left, right)
             if operator == '==':
-                self.asm.emit(OP_JEQ_X, 6, 8, target=yes)
+                self.asm.emit(OP_JEQ_X, 6, 7, target=yes)
             elif operator == '!=':
-                self.asm.emit(OP_JNE_X, 6, 8, target=yes)
+                self.asm.emit(OP_JNE_X, 6, 7, target=yes)
             elif operator == '<':
-                self.asm.emit(OP_JGT_X, 8, 6, target=yes)
+                self.asm.emit(OP_JGT_X, 7, 6, target=yes)
             elif operator == '<=':
-                self.asm.emit(OP_JGE_X, 8, 6, target=yes)
+                self.asm.emit(OP_JGE_X, 7, 6, target=yes)
             elif operator == '>':
-                self.asm.emit(OP_JGT_X, 6, 8, target=yes)
+                self.asm.emit(OP_JGT_X, 6, 7, target=yes)
             else:
-                self.asm.emit(OP_JGE_X, 6, 8, target=yes)
+                self.asm.emit(OP_JGE_X, 6, 7, target=yes)
             self.asm.jump(no)
             return
         self.value(node, 6)
@@ -300,6 +334,11 @@ class Compiler:
         self.asm.emit(OP_MOV_K64, 1, imm=slot)
         self.asm.emit(OP_MOV_X64, 2, src)
         self.asm.emit(OP_CALL, imm=HELPER_SCRATCH_STORE)
+
+    def scratch_load(self, slot: int, dst: int) -> None:
+        self.asm.emit(OP_MOV_K64, 1, imm=slot)
+        self.asm.emit(OP_CALL, imm=HELPER_SCRATCH_LOAD)
+        self.asm.emit(OP_MOV_X64, dst, 0)
 
     def store_named(self, name: str, expr) -> None:
         slot = self.slot_for(name)
