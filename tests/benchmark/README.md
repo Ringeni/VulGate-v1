@@ -57,8 +57,28 @@ application-grounded oracle.  Their old PoCs/benign seeds must be rebuilt (or
 the cases dropped) before any claim about the corresponding DSL patches can be
 made.
 
-## Coverage
+## Coverage and the PHP / brotli status
 
-This harness currently covers nginx only.  The same criteria should be applied
-to httpd (2.4.68 → 2.4.71), PHP (baseline/reference builds) and brotli
-(baseline/reference libraries) before those patches are considered verified.
+This harness currently covers **nginx only**.  The other applications were
+probed with the same criteria but no case is admissible yet:
+
+* **PHP 8.5.12** (baseline vs reference builds): GET, urlencoded POST,
+  multipart upload and upload-progress POST all behave identically.  The real
+  source difference is OOM hardening in `main/rfc1867.c` / `ext/session/session.c`
+  (`ZEND_HAS_OOM()` results are propagated instead of ignored), so an oracle
+  needs an allocation failure inside multipart registration.  Driving
+  `memory_limit` low makes both builds abort with the same 200/fatal-OOM page
+  (only the allocation size in the message differs), so it is not an oracle
+  yet.  A deterministic path is to inject an allocator failure at chosen
+  allocation points (Zend MM / `LD_PRELOAD` shim) and compare baseline partial
+  `$_POST`/`$_FILES` against reference error handling.
+* **brotli 1.2.0** (baseline vs reference libraries): the reference build adds
+  error propagation for block-switch decoding
+  (`BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH = -17`), but a real stream that
+  reaches the `max_block_type <= 1` branch is not available; corpus and
+  truncation sweeps show no baseline/reference divergence.  The existing
+  constructed-state driver is not a real benchmark case.
+* **httpd 2.4.68 → 2.4.71**: not ported yet.
+
+The same criteria (baseline misbehaves, reference healthy, benign controls
+identical) must be met before these patches can be called verified.
