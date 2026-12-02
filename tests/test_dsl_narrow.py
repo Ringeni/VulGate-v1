@@ -15,6 +15,7 @@ FIELD_OFFSETS = {
     'zend_ps_globals::rfc1867_progress': 392,
     'php_session_rfc1867_progress::key': 16,
     'request_rec::hostname': 80,
+    'BrotliDecoderStateStruct::num_block_types': 312,
 }
 
 
