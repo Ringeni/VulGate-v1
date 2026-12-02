@@ -144,10 +144,18 @@ def member_offset(binary: Path, struct_name: str, member_path: str) -> int:
             member = _member_of(dwarf, die, struct_name, part)
             location = member.attributes.get('DW_AT_data_member_location')
             if location is None:
-                if member.attributes.get('DW_AT_data_bit_offset') is not None:
-                    raise ResolveError('bit-field member is unsupported: %s.%s'
-                                       % (struct_name, part))
-                raise ResolveError('member %s has no byte offset' % part)
+                bit = member.attributes.get('DW_AT_data_bit_offset')
+                if bit is None:
+                    bit = member.attributes.get('DW_AT_bit_offset')
+                if bit is None:
+                    raise ResolveError('member %s has no byte offset' % part)
+                # A bit-field has no byte offset of its own; the containing byte
+                # is what a vg_read_u8() needs, and the caller masks the bit.
+                offset += int(bit.value) // 8
+                if index == len(parts) - 1:
+                    continue
+                raise ResolveError('%s.%s is a bit-field and cannot be followed'
+                                   % (struct_name, part))
             offset += int(location.value)
             if index == len(parts) - 1:
                 continue

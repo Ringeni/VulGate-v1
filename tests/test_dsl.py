@@ -4,6 +4,15 @@ import sys
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+FIELD_OFFSETS = {
+    "ngx_http_request_t::uri_changed": 1183,
+    "ngx_http_request_t::ncaptures": 1048,
+    "ngx_http_request_t::realloc_captures": 1162,
+    "_sapi_globals_struct::request_parse_body_context": 560,
+    "_sapi_globals_struct::rfc1867_uploaded_files": 416,
+    "_php_core_globals::modules_activated": 488,
+}
+
 sys.path.insert(0, str(ROOT))
 
 from runtime.dsl import parser, vm  # noqa: E402
@@ -67,7 +76,8 @@ def test_all_generated_patches_compile() -> None:
         patch = parser.load(path)
         assert patch.mounts
         addresses = {name: 1 for mount in patch.mounts for name in mount.global_names}
-        compiled = vm.compile_patch(patch, addresses, overrides=values)
+        compiled = vm.compile_patch(patch, addresses, overrides=values,
+                                     field_offsets=FIELD_OFFSETS)
         assert len(compiled.mounts) == len(patch.mounts)
         assert all(mount.code for mount in compiled.mounts)
 
