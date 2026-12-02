@@ -1,0 +1,190 @@
+{
+  "schema": "vulgate.benchmark/v1",
+  "note": "Only cases with a reproducible baseline-vs-reference behavioural difference on real binaries are listed. The reference build (nginx 1.31.7) is the oracle; the self-written VulGate specs are not trusted.",
+  "cases": [
+    {
+      "id": "CVE-2026-15176",
+      "app": "nginx-1.31.6",
+      "config": "alias_rewrite",
+      "benign": [
+        {
+          "method": "GET",
+          "path": "/plain",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/value?name=ordinary",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/files/file.txt",
+          "headers": {}
+        }
+      ],
+      "trigger": [
+        {
+          "method": "GET",
+          "path": "/a-very-long-prefix/file.txt",
+          "headers": {}
+        }
+      ],
+      "expect": {
+        "baseline": "crash",
+        "patched": {
+          "block_status": [
+            200
+          ]
+        }
+      },
+      "evidence": "baseline SIGSEGV (-11) on the alias rewrite request; reference 200 with 'fn=' body"
+    },
+    {
+      "id": "CVE-2026-27654",
+      "app": "nginx-1.29.6",
+      "config": "dav_alias",
+      "files": {
+        "www/really-long-directory-name/poc-src.txt": "ordinary DAV file\n"
+      },
+      "benign": [
+        {
+          "method": "GET",
+          "path": "/plain",
+          "headers": {}
+        },
+        {
+          "method": "COPY",
+          "path": "/dav/poc-src.txt",
+          "headers": {
+            "Destination": "/dav/copy.txt",
+            "Overwrite": "T",
+            "Depth": "infinity"
+          }
+        },
+        {
+          "method": "COPY",
+          "path": "/dav/poc-src.txt",
+          "headers": {
+            "Destination": "/dav/",
+            "Overwrite": "T",
+            "Depth": "infinity"
+          }
+        },
+        {
+          "method": "COPY",
+          "path": "/dav/poc-src.txt",
+          "headers": {
+            "Destination": "/dav/c",
+            "Overwrite": "T",
+            "Depth": "infinity"
+          }
+        }
+      ],
+      "trigger": [
+        {
+          "method": "COPY",
+          "path": "/dav/poc-src.txt",
+          "headers": {
+            "Destination": "/dav",
+            "Overwrite": "T",
+            "Depth": "infinity"
+          }
+        }
+      ],
+      "expect": {
+        "baseline": "divergence",
+        "patched": {
+          "block_status": [
+            400
+          ]
+        }
+      },
+      "evidence": "baseline serves a 404 from a garbage path (UB); reference rejects the short Destination with 400"
+    },
+    {
+      "id": "CVE-2026-42945",
+      "app": "nginx-1.29.6",
+      "config": "isargs",
+      "benign": [
+        {
+          "method": "GET",
+          "path": "/plain",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/value?name=ordinary",
+          "headers": {}
+        }
+      ],
+      "trigger": [
+        {
+          "method": "GET",
+          "path": "/a%25b",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25%25",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/a%2525b",
+          "headers": {}
+        }
+      ],
+      "expect": {
+        "baseline": "crash",
+        "patched": {
+          "block_status": [
+            500
+          ]
+        }
+      },
+      "evidence": "baseline aborts with SIGABRT (-6) on the percent-encoded rewrite request; reference stays 200"
+    },
+    {
+      "id": "CVE-2026-93479",
+      "app": "nginx-1.31.6",
+      "config": "script_capture",
+      "benign": [
+        {
+          "method": "GET",
+          "path": "/plain",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/value?name=ordinary",
+          "headers": {}
+        }
+      ],
+      "trigger": [
+        {
+          "method": "GET",
+          "path": "/m/file.txt",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/m/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "headers": {}
+        },
+        {
+          "method": "GET",
+          "path": "/dynamic/file.txt?dir=www",
+          "headers": {}
+        }
+      ],
+      "expect": {
+        "baseline": "crash",
+        "patched": {
+          "no_hang": true
+        }
+      },
+      "evidence": "baseline aborts with SIGABRT (-6) after the long /m/ capture request; reference stays healthy"
+    }
+  ]
+}
