@@ -420,64 +420,28 @@ field("ngx_http_request_t", "uri.len")              → 856
 合法态、非原 callsite  正常放行（不再 fail-closed 误拦）
 ```
 
-## 4. 选用的 20 个漏洞补丁
+## 4. 20 个漏洞补丁
 
-当前 `runtime/dsl/patches/` 中选了以下 20 个 CVE：
+`runtime/dsl/patches/` 收集了 20 个案例的 DSL 补丁。**旧版 README 中的"已验证"状态来自
+自研 spec 驱动的测试，不再作为验证依据**：那些 spec 存在陈旧 fixture、benign seed 与 PoC
+相同的自相矛盾案例，以及错误的字段偏移（详见 `tests/benchmark/README.md`）。
 
-| # | 漏洞 | 应用 | 挂载函数 | 当前验证状态 |
-|---:|---|---|---|---|
-| 1 | CVE-2026-15176 | nginx | `ngx_http_map_uri_to_path` | 已验证：`/files/file.txt` 200 → 500 |
-| 2 | CVE-2026-27654 | nginx | `ngx_http_dav_copy_move_handler` | 已验证：DAV COPY 204 → 400（真实基线 SIGSEGV） |
-| 3 | CVE-2026-42055 | nginx | `ngx_http_proxy_v2_create_request` / `ngx_http_grpc_create_request` | 已验证：`/h2proxy`、`/grpc` 502 → 500 |
-| 4 | CVE-2026-42533 | nginx | `ngx_http_map_variable` | 已命中且 BLOCK 执行；HTTP 仍为 200（该返回 -1 未改变状态） |
-| 5 | CVE-2026-42945 | nginx | `ngx_http_rewrite_handler` | 已验证：BLOCK 500；PASS 变体 302 |
-| 6 | CVE-2026-47360 | httpd | `proxy_handler` | 已验证触发：internal redirect run=1（HTTP 404 由 ErrorDocument 决定） |
-| 7 | CVE-2026-56153 | httpd | `xlate_out_filter` | 已验证：charset 请求 200 → 500 |
-| 8 | CVE-2026-56154 | httpd | `lookup_variable` | 已验证：`Location: ...?x=` |
-| 9 | CVE-2026-56449 | httpd | `pcomment` | 已验证：条件注释被删除 |
-| 10 | CVE-2026-57941 | httpd | `h2_c1_setup` | 已验证：HTTP/2 连接失败 |
-| 11 | CVE-2026-60005 | nginx | `ngx_http_regex_exec` | 已触发 run=1（SSI set subrequest）；HTTP 层仍 200 |
-| 12 | CVE-2026-63292 | httpd | `mva_translate` | 已验证：vhost 请求 200 → 414 |
-| 13 | CVE-2026-63686 | httpd | `xml2enc_ffunc` | 已验证：xml 请求 200 → 500 |
-| 14 | CVE-2026-9256 | nginx | `ngx_http_rewrite_handler` | 已验证：500 |
-| 15 | CVE-2026-93479 | nginx | `ngx_http_script_check_length` | **未通过**：真实 nginx 下请求挂住 |
-| 16 | CVE-2026-93546 | httpd | `dav_method_proppatch` | 已验证：PROPPATCH 207 → 503 |
-| 17 | CVE-2026-97205 | nginx | `ngx_http_copy_filter` | 已验证触发：SSI + proxy_store + aio_write，run=1；HTTP 000（action -1 断流） |
-| 18 | CVE-2026-109618 | PHP | `rfc1867_post_handler` | 已验证：multipart 解析被阻断 |
-| 19 | CVE-2026-109619 | PHP | `php_session_rfc1867_callback` | 已验证：fresh session 下 files 正常、progress=false |
-| 20 | CVE-2026-111497 | brotli | `WriteRingBuffer`（无 callsite observer） | 已验证：环不变量越界 → -9，正常流无差异 |
+当前唯一可信的验证口径是 [`tests/benchmark/`](tests/benchmark/README.md)：只有
+"baseline 真实崩溃/行为分歧、reference 健康、benign 控件一致"的案例才被采纳。
+目前可复现并已测的 nginx 案例：
 
-说明：
+| 案例 | baseline | reference (1.31.7) | DSL 补丁 |
+|---|---|---|---|
+| CVE-2026-15176 | SIGSEGV (-11) | 200 | 通过 |
+| CVE-2026-27654 | 垃圾路径 404（UB） | 400 | 通过 |
+| CVE-2026-42945 | SIGABRT (-6) | 200 | 不通过：caller 级守卫把 benign 也 500 |
+| CVE-2026-93479 | SIGABRT (-6) | 健康 | 不通过：只读 action 写不了 `e->ip`，脚本请求挂死 |
 
-- 20 个 patch 都已经完成过安装；
-- 上表“已验证”只表示在当前真实应用路径上观察到了预期效果；
-- `93479` 仍未通过；
-- `109619` 在 fresh session 下已验证通过；
-- `93479` 的 coarse 替代版本在 `runtime/dsl/patches_alt/CVE-2026-93479-rewrite.json`：
-  hook `ngx_http_rewrite_handler`，返回 500，不需要 action writes；已验证真实 nginx 500，但粒度比官方 check_length 条件粗；
-- 验证 109619 时必须使用新的 `PHPSESSID`（或开启 `session.upload_progress.cleanup`），否则会读到同一 session 上一次请求遗留的 progress，误判为未生效；
-- `60005` 已用 SSI set subrequest 触发 run=1，但 action -1 没有在 HTTP 层体现；
-- `97205` 已用 SSI + proxy_store + aio_write 触发 run=1，HTTP 000 是 action -1 断流；
-- `42533` 的 guard 已执行 BLOCK，但该函数的返回 -1 没有改变 HTTP 200 结果，不能算 HTTP 层已验证阻断。
+其余 nginx 案例（60005/9256/97205/42055/42533）在真实二进制上无法复现
+baseline/reference 差异，暂不宣称已验证；httpd/PHP/brotli 需按同一标准补建 benchmark。
 
-### 4.1 写依赖补丁的 return-only 降级
-
-VM 只读，不支持 action writes，因此 3 个写依赖补丁改成 return-only：
-
-```text
-CVE-2026-93479:
-  ngx_http_script_check_length + length != 0
-  return -1
-  另有 runtime/dsl/patches_fine/CVE-2026-93479.json（end - pos < len）
-
-CVE-2026-42945 / CVE-2026-9256:
-  ngx_http_rewrite_handler
-  return 500
-```
-
-这是有意的语义降级，不等于原始字段写补丁。
-
----
+可选变体：`runtime/dsl/patches_narrow/` 是在不放弃目标拦截的前提下降低 over-block 的
+收窄版本（109619、63292）；`patches_alt/`、`patches_fine/` 是 93479 的旧粒度变体，保留仅作参考。
 
 ## 5. DSL → VM → Frida 性能
 
@@ -558,30 +522,18 @@ CLI 端到端安装（5 次）:
 
 ## 6. 当前限制
 
-- VM 只读，不支持 action writes；
+- VM 只读，不支持 action writes（`e->ip`/`e->status` 这类错误路径无法复刻）；
 - 无 `->` / `.`；成员访问用 `field("Struct","member")`，指针跨层需多步 `vg_read_*`；
-- `field()` 不支持位域、匿名成员、数组下标；要求目标带 DWARF（strip 后解析失败）；
+- `field()` 支持位域成员（返回所在字节），但不支持匿名成员与数组下标；要求目标带 DWARF；
 - `for` 只支持固定常量上界、从 0 开始、`i++`、≤256 次，不支持嵌套循环/while；
-- callsite 目前只解析直接 `call`，PLT/内联调用有限；
-- 位置解析只适配 x86-64 Linux；
+- callsite 目前只解析直接 `call`，PLT/内联调用有限；位置解析只适配 x86-64 Linux；
 - `local()` 只支持 DWARF exprloc，loclist 未实现；`DW_OP_fbreg` 需要可解析的
   `DW_AT_frame_base`（CFA 情形按序言推 `rbp+16` / `rsp+bias`）；
 - 决策返回值 0/1/2/3 中，当前安装器只把 1 当拦截，UNKNOWN/VM_ERROR 按放行处理；
-- map 是程序级全局，没有 thread-scoped 分片；
-- Frida 回调仍主要适合单线程路径；
-- 没有常驻 daemon / uninstall 子命令；
-- 安装失败没有完整事务回滚；
-- 真实应用行为覆盖仍不完整：
-  - nginx：部分 patch；
-  - httpd：部分 patch；
-  - PHP：109618 通过，109619 在 fresh session 下通过；
-  - brotli：111497 通过；
-- 93479 当前仍未通过；
-- 60005 已触发 run=1，但 HTTP 层没有体现 action 效果；
-- 97205 已触发 run=1，HTTP 000 是 action -1 断流；
-- 42533 的 BLOCK 已执行，但 HTTP 层没有观察到阻断效果。
-
----
+- 真实程序上已确认的问题（由 `tests/benchmark` 复现）：
+  - 42945 的 caller 级 guard 会拦截所有 regex/rewrite 流量（over-block）；
+  - 93479 的 guard 返回 `-1` 但不写 `e->ip`，脚本请求会挂死；
+  - 111497 的环不变量补丁在正常流上无副作用，但真实触发流尚未构造出来。
 
 ## 7. 仓库结构
 
@@ -592,14 +544,16 @@ runtime/dsl/
   resolve.py         符号/地址/global/field/local 解析
   x86.py             x86-64 callsite/line 解析
   dwarf_local.py     caller local 解析（含 frame base/CFA）
-  dwarf_types.py     结构体成员名 → 偏移（嵌套、typedef）
+  dwarf_types.py     结构体成员名 → 偏移（嵌套、typedef、位域）
   vm_run.py          Frida 安装器
   patches/           20 个 CVE JSON 补丁
-  patches_alt/       93479 粗粒度替代版
-  patches_fine/      93479 细粒度版
+  patches_narrow/    降低 over-block 的收窄变体（可选启用）
+  patches_alt/       93479 旧粒度变体（legacy，仅参考）
+  patches_fine/      93479 旧细粒度变体（legacy，仅参考）
 
 runtime/vm.c         Shadow VM
 runtime/frida/       Frida bridge/build/symbols
-tests/               DSL/VM 测试
+tests/               DSL/VM 单元测试
+tests/benchmark/     以真实 baseline/reference 行为为准的 nginx benchmark
 tools/               性能与同步工具
 ```

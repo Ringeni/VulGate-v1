@@ -17,7 +17,6 @@
 | `run.py` | 统一 CLI |
 | `patches/*.json` | 20 个 CVE 补丁 |
 | `patches_alt/`、`patches_fine/` | 93479 的替代/细粒度版本 |
-| `vm_*_validate.py`、`vm_bench.py` | 合成 fixture 上的 VM 验证与基准 |
 
 ## 一、补丁格式
 
@@ -215,28 +214,23 @@ python -m runtime.dsl.run --dsl runtime/dsl/patches/CVE-2026-15176.json --pid 12
 bridge 由 `python -m runtime.frida.build` 构建到 `build/frida-vm/vulgate_frida.so`。
 `--duration` 让它自然到期再 detach，不要强行 kill。
 
-## 七、验证（服务器 qizhi-51）
+## 七、验证
+
+单元测试：
 
 ```sh
-python -m runtime.dsl.vm_validate
-python -m runtime.dsl.vm_map_validate
-python -m runtime.dsl.vm_callsite_validate
-python -m runtime.dsl.vm_brotli_validate
-python -m runtime.dsl.vm_php_validate
-python -m runtime.dsl.vm_93479_validate
-python -m pytest tests/test_dsl*.py
+python -m pytest tests
 ```
 
-历史结果（合成 fixture，脚本输出为准）：
+真实程序验证（唯一可信口径）：[`tests/benchmark/`](../../tests/benchmark/README.md)
 
-- `vm_validate`：逐补丁 fixture，命中即 BLOCK；
-- `vm_map_validate`：动态 key + consume，第一次 BLOCK、第二次 PASS；
-- `vm_callsite_validate`：callsite + `local("available_in")`；
-- `vm_brotli_validate`：111497 旧版 observer/local/map 语义；
-- `vm_php_validate`：PHP 109618 全局 selector 真实读取；
-- `vm_93479_validate`：官方 `check_length + length != 0` 与细粒度 `end - pos < len`。
+```sh
+python tests/benchmark/run_nginx_benchmark.py --out /tmp/run \
+    --patch-tree /mnt/vulgate-work/VulGate-new
+```
 
-真实 nginx 1.31.6：27654 DAV COPY 由 204 变 400；93479/42945 由 200/302 变 500。
+旧的 `vm_*_validate.py` / `validate20.py` 已移除：它们依赖自研 spec 的合成 fixture，
+其结论不再作为验证依据。
 
 ## 八、限制
 
