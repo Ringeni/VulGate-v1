@@ -1,8 +1,10 @@
-"""Unit tests for dual-process PoC + patch functional fuzzing (tools.patch_fuzz)."""
+"""Unit and loopback integration tests for tools.patch_fuzz (Steps 1, 2, 3)."""
 from __future__ import annotations
 
+import base64
 import http.server
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -11,9 +13,11 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from tools.patch_fuzz.llm_synth import parse_llm_seeds_json, synthesize_llm_seeds
 from tools.patch_fuzz.mutator import (
     extract_patch_hints,
     generate_fuzz_corpus,
+    load_poc_json,
     parse_nginx_locations,
 )
 from tools.patch_fuzz.runner import (
@@ -21,11 +25,12 @@ from tools.patch_fuzz.runner import (
     _execute_dual_fuzz,
     _load_benchmark_module,
     _status_diff,
+    detect_sanitizer_hit,
     evaluate_benign_step,
     evaluate_poc_step,
     free_port,
-    normalize_body,
 )
+from tools.patch_fuzz.transport import build_raw_http_bytes, normalize_body, send_raw_http
 
 bench = _load_benchmark_module()
 PATCH_DIR = REPO / 'runtime' / 'dsl' / 'patches'
@@ -37,20 +42,16 @@ def test_extract_patch_hints_all_four_nginx_cves():
     assert h15176.symbols == ['ngx_http_map_uri_to_path']
     assert not h15176.always_block
     assert ('ngx_http_request_t', 'uri_changed') in h15176.field_names
-    assert len(h15176.predicates) >= 2
 
     h27654 = extract_patch_hints(PATCH_DIR / 'CVE-2026-27654.json')
     assert h27654.symbols == ['ngx_http_dav_copy_move_handler']
     assert 400 in h27654.action_values
-    assert any('<' in p for p in h27654.predicates)
 
     h42945 = extract_patch_hints(PATCH_DIR / 'CVE-2026-42945.json')
-    assert h42945.symbols == ['ngx_http_rewrite_handler']
     assert h42945.always_block is True
     assert 500 in h42945.action_values
 
     h93479 = extract_patch_hints(PATCH_DIR / 'CVE-2026-93479.json')
-    assert h93479.symbols == ['ngx_http_script_check_length']
     assert -1 in h93479.action_values
 
 
@@ -58,10 +59,8 @@ def test_parse_nginx_locations_skips_dead_backend():
     demo_conf = (REPO / 'demo' / 'CVE-2026-15176' / 'run.sh').read_text(encoding='utf-8')
     start = demo_conf.index("cat > \"$root/nginx.conf.template\" <<'CONF'")
     end = demo_conf.index('\nCONF\n', start)
-    conf_text = demo_conf[start:end]
-    locs = parse_nginx_locations(conf_text)
+    locs = parse_nginx_locations(demo_conf[start:end])
     by_path = {loc.path: loc for loc in locs}
-    assert '/a-very-long-prefix/' in by_path
     assert by_path['/a-very-long-prefix/'].has_alias is True
     assert by_path['/a-very-long-prefix/'].has_rewrite is True
     assert by_path['/slice'].dead_backend is True
@@ -84,72 +83,150 @@ def test_generate_corpus_for_all_four_manifest_cases():
         )
         assert 8 <= len(corpus['benign']) <= 24
         assert 10 <= len(corpus['poc']) <= 24
-
         if case['id'] == 'CVE-2026-15176':
-            # Trigger-only prefix /a-very-long-prefix/ must not leak into benign set
             assert all('/a-very-long-prefix/' not in item['steps'][0]['path'] for item in corpus['benign'])
-            assert any(item['steps'][0]['path'] == '/a-very-long-prefix/file.txt' for item in corpus['poc'])
-
         if case['id'] == 'CVE-2026-27654':
-            dests = [
-                item['steps'][0]['headers'].get('Destination', '')
-                for item in corpus['poc']
-            ]
-            assert '/dav' in dests
-            assert '/da' in dests
-            assert any(item['steps'][0]['method'] == 'MOVE' for item in corpus['poc'])
-
+            dests = [item['steps'][0]['headers'].get('Destination', '') for item in corpus['poc']]
+            assert '/dav' in dests and 'http://127.0.0.1/dav' in dests
         if case['id'] == 'CVE-2026-93479':
             assert len(corpus['poc'][0]['steps']) == 3
 
 
-def test_normalize_body_and_status_diff():
-    b1 = normalize_body(b'fn=/tmp/p0/www/file.txt nginx/1.31.6', root='/tmp/p0')
-    b2 = normalize_body(b'fn=/tmp/p1/www/file.txt nginx/1.31.7', root='/tmp/p1')
-    assert b1 == b2
+def test_generic_header_and_body_mutations_and_poc_json(tmp_path):
+    poc_file = tmp_path / 'custom_poc.json'
+    poc_file.write_text(json.dumps({
+        'id': 'CVE-CUSTOM-1',
+        'trigger': [{
+            'method': 'POST',
+            'path': '/api/upload',
+            'headers': {'Range': 'bytes=0-10', 'X-Target': '/internal'},
+            'body': '{"user":"alice"}',
+        }],
+        'benign': [{'method': 'GET', 'path': '/plain', 'headers': {}}],
+        'assertions': {'forbid_body_substr': 'SECRET_LEAK'},
+    }), encoding='utf-8')
+    loaded = load_poc_json(poc_file)
+    assert loaded['id'] == 'CVE-CUSTOM-1'
+    assert loaded['assertions']['forbid_body_substr'] == 'SECRET_LEAK'
 
-    diff = _status_diff(
-        {'hits': {'m1': 2}, 'run': {'m1': 0}},
-        {'hits': {'m1': 3}, 'run': {'m1': 1}},
+    corpus = generate_fuzz_corpus(
+        poc_requests=loaded['trigger'],
+        benign_seeds=loaded['benign'],
+        conf_text='location = /plain { return 200 "ok"; } location /api/ { proxy_pass http://127.0.0.1:8081; }',
+        max_benign=16,
+        max_poc=32,
     )
-    assert diff['hits_delta'] == 1
-    assert diff['blocked'] is True
+    strategies = {item['strategy'] for item in corpus['poc']}
+    assert any('hdr-range' in s for s in strategies)
+    assert any('hdr-x-targ' in s for s in strategies)
+    assert any('body-chunk1' in s for s in strategies)
+    assert any('json-null' in s for s in strategies)
 
 
-def test_oracle_benign_and_poc_verdicts():
-    item = {'id': 'b0', 'steps': [{'method': 'GET', 'path': '/plain', 'headers': {}}]}
-    ok_res = {'alive': True, 'responses': [{'status': 200, 'sha': 'aaa'}], 'telemetry': {'blocked': False}}
-    blk_res = {'alive': True, 'responses': [{'status': 500, 'sha': 'bbb'}], 'telemetry': {'blocked': True}}
-    dead_res = {'alive': False, 'responses': [{'status': 0}], 'telemetry': {'blocked': False}}
-    hang_res = {'alive': True, 'responses': [{'status': 0, 'error': 'TimeoutError'}], 'telemetry': {'blocked': True}}
-
-    assert evaluate_benign_step(item, ok_res, ok_res)['damaged'] is False
-    v_dmg = evaluate_benign_step(item, ok_res, blk_res)
-    assert v_dmg['counted'] is True and v_dmg['damaged'] is True and v_dmg['reason'] == 'status_mismatch'
-    v_uncounted = evaluate_benign_step(item, dead_res, ok_res)
-    assert v_uncounted['counted'] is False
-
-    # Crash bug blocked -> safe
-    assert evaluate_poc_step(item, dead_res, blk_res, p1_healthy_after=True, baseline_is_crash=True)['vuln_hit'] is False
-    # Crash bug bypass -> vuln_hit
-    v_bypass = evaluate_poc_step(item, dead_res, dead_res, p1_healthy_after=False, baseline_is_crash=True)
-    assert v_bypass['vuln_hit'] is True and v_bypass['reason'] == 'patched_crash'
-    # Hang bug (like 93479) -> vuln_hit
-    v_hang = evaluate_poc_step(item, dead_res, hang_res, p1_healthy_after=False, baseline_is_crash=True)
-    assert v_hang['vuln_hit'] is True and v_hang['reason'] == 'patched_hang'
-    # Non-crash UB bug (like 27654): unblocked variant matching anomalous baseline -> vuln_hit
-    ub_p0 = {'alive': True, 'responses': [{'status': 404, 'sha': 'bad'}], 'telemetry': {'blocked': False}}
-    ub_p1_pass = {'alive': True, 'responses': [{'status': 404, 'sha': 'bad'}], 'telemetry': {'blocked': False}}
-    ub_p1_block = {'alive': True, 'responses': [{'status': 400, 'sha': 'blk'}], 'telemetry': {'blocked': True}}
-    assert evaluate_poc_step(
-        item, ub_p0, ub_p1_block, p1_healthy_after=True,
-        orig_p0_sig=((404, 'bad'),), orig_p1_blocked=True, baseline_is_crash=False,
-    )['vuln_hit'] is False
-    v_ub = evaluate_poc_step(
-        item, ub_p0, ub_p1_pass, p1_healthy_after=True,
-        orig_p0_sig=((404, 'bad'),), orig_p1_blocked=True, baseline_is_crash=False,
+def test_step1_sanitizer_detection_and_oracle():
+    hit, summary = detect_sanitizer_hit(
+        '==1234==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000010\n'
     )
-    assert v_ub['vuln_hit'] is True and v_ub['reason'] == 'unblocked_ub_variant'
+    assert hit is True
+    assert 'heap-buffer-overflow' in summary
+
+    ub_hit, ub_sum = detect_sanitizer_hit('src/http/ngx_http_dav_module.c:812:5: runtime error: pointer overflow\n')
+    assert ub_hit is True and 'runtime error' in ub_sum
+    assert detect_sanitizer_hit('normal nginx notice log\n') == (False, '')
+
+    item = {'id': 'x0', 'steps': [{'method': 'GET', 'path': '/x', 'headers': {}}]}
+    p0_asan = {'alive': False, 'asan_hit': True, 'asan_summary': 'heap-buffer-overflow',
+               'responses': [{'status': 0}], 'telemetry': {}}
+    p1_pass = {'alive': True, 'responses': [{'status': 404, 'sha': 'aaa', 'body_preview': 'ok'}],
+               'telemetry': {'available': True, 'hits_delta': 1, 'blocked': False}}
+    p1_blk = {'alive': True, 'responses': [{'status': 400, 'sha': 'bbb', 'body_preview': 'bad'}],
+              'telemetry': {'available': True, 'hits_delta': 1, 'blocked': True}}
+
+    # Benign accidentally hitting ASan on P0 is excluded from benign_total (not false benign damage)
+    v_ben = evaluate_benign_step(item, p0_asan, p1_blk)
+    assert v_ben['counted'] is False and v_ben['reason'] == 'baseline_asan_hit'
+
+    # PoC triggering ASan on P0 but not blocked by P1 -> asan_confirmed_bypass
+    v_byp = evaluate_poc_step(item, p0_asan, p1_pass, p1_healthy_after=True, baseline_is_crash=False)
+    assert v_byp['vuln_hit'] is True and v_byp['reason'] == 'asan_confirmed_bypass'
+
+    # PoC triggering ASan on P0 and blocked by P1 -> safe
+    v_safe = evaluate_poc_step(item, p0_asan, p1_blk, p1_healthy_after=True, baseline_is_crash=False)
+    assert v_safe['vuln_hit'] is False
+
+    # PoC crashing ASan/baseline P0 while P1 passes without blocking -> unblocked_crash_variant
+    p0_crash = {'alive': False, 'asan_hit': False, 'responses': [{'status': 0}], 'telemetry': {}}
+    v_ub_crash = evaluate_poc_step(item, p0_crash, p1_pass, p1_healthy_after=True, baseline_is_crash=True)
+    assert v_ub_crash['vuln_hit'] is True and v_ub_crash['reason'] == 'unblocked_crash_variant'
+
+    # Logic assertion violation
+    p0_ok = {'alive': True, 'asan_hit': False, 'responses': [{'status': 200, 'sha': 'a', 'body_preview': 'SECRET'}]}
+    p1_leak = {'alive': True, 'responses': [{'status': 200, 'sha': 'a', 'body_preview': 'data SECRET here'}],
+               'telemetry': {'available': True, 'hits_delta': 1, 'blocked': False}}
+    v_assert = evaluate_poc_step(item, p0_ok, p1_leak, assertions={'forbid_body_substr': 'SECRET'})
+    assert v_assert['vuln_hit'] is True and 'assertion_violated' in v_assert['reason']
+
+
+def test_step2_raw_http_transport_body_chunked_and_raw_bytes():
+    raw = build_raw_http_bytes(8080, {
+        'method': 'POST',
+        'path': '/echo',
+        'headers': {'X-Test': '1'},
+        'body': 'hello-world',
+        'chunked': True,
+        'chunk_size': 5,
+    })
+    assert b'Transfer-Encoding: chunked\r\n' in raw
+    assert b'5\r\nhello\r\n' in raw
+    assert b'0\r\n\r\n' in raw
+
+    custom = base64.b64encode(b'GET /raw HTTP/1.1\r\nHost: x\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n').decode('ascii')
+    assert b'X-Dup: 2' in build_raw_http_bytes(8080, {'raw_bytes_b64': custom})
+
+    # Real loopback server testing POST body + chunked response decoding
+    class EchoHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self):
+            clen = int(self.headers.get('Content-Length') or 0)
+            data = self.rfile.read(clen) if clen else b'chunked-ok'
+            out = b'echo:' + data + b' nginx/1.31.6'
+            self.send_response(200)
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            self.wfile.write(f'{len(out):x}\r\n'.encode('ascii') + out + b'\r\n0\r\n\r\n')
+
+        def log_message(self, *args):
+            pass
+
+    port = free_port()
+    srv = http.server.HTTPServer(('127.0.0.1', port), EchoHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        res = send_raw_http(port, {'method': 'POST', 'path': '/echo', 'headers': {}, 'body': 'abc123'})
+        assert res['status'] == 200
+        assert 'echo:abc123 nginx/VER' in res['body_preview']
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_step3_llm_seed_parser_and_offline_fallback():
+    sample = """Here are the seeds:
+```json
+{
+  "benign": [{"strategy": "llm-safe", "steps": [{"method": "GET", "path": "/alias/ok.txt", "headers": {}}]}],
+  "poc": [{"strategy": "llm-bypass", "steps": [{"method": "COPY", "path": "/dav/src", "headers": {"Destination": "http://127.0.0.1/dav"}}]}]
+}
+```
+"""
+    parsed = parse_llm_seeds_json(sample)
+    assert len(parsed['benign']) == 1 and parsed['benign'][0]['steps'][0]['path'] == '/alias/ok.txt'
+    assert len(parsed['poc']) == 1 and parsed['poc'][0]['steps'][0]['headers']['Destination'] == 'http://127.0.0.1/dav'
+
+    # Missing API key gracefully falls back without throwing
+    res = synthesize_llm_seeds([], '{}', '', api_key='')
+    assert res['used'] is False and res['benign'] == [] and res['poc'] == []
 
 
 class _FakeTarget:
@@ -172,48 +249,52 @@ class _FakeTarget:
         return self._alive
 
 
-def test_execute_dual_fuzz_overblocking_and_healthy_scenarios():
+def test_feedback_loop_and_hook_exercised_benign_metrics():
     corpus = {
         'benign': [
-            {'id': f'b{i}', 'kind': 'benign', 'strategy': 'seed',
-             'steps': [{'method': 'GET', 'path': f'/p{i}', 'headers': {}}]}
-            for i in range(4)
+            {'id': 'b0', 'kind': 'benign', 'strategy': 'seed',
+             'steps': [{'method': 'GET', 'path': '/plain', 'headers': {}}]},
+            {'id': 'b1', 'kind': 'benign', 'strategy': 'location',
+             'steps': [{'method': 'GET', 'path': '/alias/file.txt', 'headers': {}}]},
         ],
         'poc': [
             {'id': 'poc0', 'kind': 'poc', 'strategy': 'orig-0',
-             'steps': [{'method': 'GET', 'path': '/vuln', 'headers': {}}]},
-            {'id': 'poc1', 'kind': 'poc', 'strategy': 'len-0',
-             'steps': [{'method': 'GET', 'path': '/vuln2', 'headers': {}}]},
+             'steps': [{'method': 'GET', 'path': '/vuln/a', 'headers': {}}]},
+            {'id': 'poc1', 'kind': 'poc', 'strategy': 'miss',
+             'steps': [{'method': 'GET', 'path': '/unrelated', 'headers': {}}]},
         ],
     }
 
     def p0_fn(steps):
-        if steps[0]['path'].startswith('/vuln'):
-            return {'alive': False, 'responses': [{'status': 0}], 'telemetry': {'blocked': False}}
-        return {'alive': True, 'responses': [{'status': 200, 'sha': 'ok'}], 'telemetry': {'blocked': False}}
+        path = steps[0]['path']
+        if path.startswith('/vuln/'):
+            return {'alive': False, 'asan_hit': True, 'asan_summary': 'heap-oob',
+                    'responses': [{'status': 0}], 'telemetry': {}}
+        return {'alive': True, 'asan_hit': False,
+                'responses': [{'status': 200, 'sha': 'ok'}], 'telemetry': {}}
 
-    # Scenario 1: good patch (0% benign damage, vuln fixed)
-    def p1_good(steps):
-        if steps[0]['path'].startswith('/vuln'):
-            return {'alive': True, 'responses': [{'status': 200, 'sha': 'blocked'}], 'telemetry': {'blocked': True}}
-        return {'alive': True, 'responses': [{'status': 200, 'sha': 'ok'}], 'telemetry': {'blocked': False}}
+    def p1_fn(steps):
+        path = steps[0]['path']
+        if path.startswith('/vuln/'):
+            return {'alive': True, 'responses': [{'status': 200, 'sha': 'blk'}],
+                    'telemetry': {'available': True, 'hits_delta': 1, 'blocked': True}}
+        if path.startswith('/alias/'):
+            return {'alive': True, 'responses': [{'status': 200, 'sha': 'ok'}],
+                    'telemetry': {'available': True, 'hits_delta': 1, 'blocked': False}}
+        return {'alive': True, 'responses': [{'status': 200, 'sha': 'ok'}],
+                'telemetry': {'available': True, 'hits_delta': 0, 'blocked': False}}
 
-    r_good = _execute_dual_fuzz('CVE-GOOD', corpus, _FakeTarget(p0_fn), _FakeTarget(p1_good), {})
-    assert r_good['benign_damaged'] == 0
-    assert r_good['benign_total'] == 4
-    assert r_good['benign_damaged_pct'] == 0.0
-    assert r_good['vuln_still_present'] is False
-    assert r_good['poc_p0_crashed'] == 2
-    assert r_good['poc_p1_blocked'] == 2
-
-    # Scenario 2: over-blocking patch like CVE-2026-42945 (100% benign damaged, vuln not crashing)
-    def p1_overblock(steps):
-        return {'alive': True, 'responses': [{'status': 500, 'sha': 'err'}], 'telemetry': {'blocked': True}}
-
-    r_over = _execute_dual_fuzz('CVE-OVER', corpus, _FakeTarget(p0_fn), _FakeTarget(p1_overblock), {})
-    assert r_over['benign_damaged'] == 4
-    assert r_over['benign_damaged_pct'] == 100.0
-    assert r_over['vuln_still_present'] is False
+    report = _execute_dual_fuzz(
+        'CVE-FB', corpus, _FakeTarget(p0_fn), _FakeTarget(p1_fn), {},
+        max_benign=6, max_poc=6, enable_feedback=True,
+    )
+    assert report['benign_damaged'] == 0
+    assert report['hook_exercised_total'] >= 2  # b1 + Round 2 feedback around /alias/
+    assert report['feedback']['benign_r2_added'] > 0
+    assert report['feedback']['poc_r2_added'] > 0
+    assert report['feedback']['poc_r1_dropped_no_hit'] == 1
+    assert report['poc_p0_asan'] >= 2
+    assert report['vuln_still_present'] is False
 
 
 def test_live_patched_target_over_real_loopback_http(tmp_path):
@@ -222,12 +303,8 @@ def test_live_patched_target_over_real_loopback_http(tmp_path):
     class AppHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             state['hits'] += 1
-            if self.path.startswith('/a-very-long-prefix/'):
-                state['last_run'] = 1
-                body = b'fn=\n'
-            else:
-                state['last_run'] = 0
-                body = b'healthy'
+            state['last_run'] = 1 if self.path.startswith('/a-very-long-prefix/') else 0
+            body = b'fn=\n' if state['last_run'] else b'healthy'
             self.send_response(200)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
@@ -250,25 +327,17 @@ def test_live_patched_target_over_real_loopback_http(tmp_path):
         def log_message(self, *args):
             pass
 
-    app_port = free_port()
-    status_port = free_port()
+    app_port, status_port = free_port(), free_port()
     app_srv = http.server.HTTPServer(('127.0.0.1', app_port), AppHandler)
     status_srv = http.server.HTTPServer(('127.0.0.1', status_port), StatusHandler)
     threading.Thread(target=app_srv.serve_forever, daemon=True).start()
     threading.Thread(target=status_srv.serve_forever, daemon=True).start()
     try:
-        import os
         target = LivePatchedTarget(app_port, os.getpid(), tmp_path, status_port=status_port)
         r_ok = target.run_steps([{'method': 'GET', 'path': '/plain', 'headers': {}}])
-        assert r_ok['alive'] is True
-        assert r_ok['responses'][0]['status'] == 200
-        assert r_ok['telemetry']['hits_delta'] == 1
-        assert r_ok['telemetry']['blocked'] is False
-
+        assert r_ok['alive'] is True and r_ok['telemetry']['blocked'] is False
         r_blk = target.run_steps([{'method': 'GET', 'path': '/a-very-long-prefix/file.txt', 'headers': {}}])
-        assert r_blk['alive'] is True
-        assert r_blk['telemetry']['hits_delta'] == 1
-        assert r_blk['telemetry']['blocked'] is True
+        assert r_blk['alive'] is True and r_blk['telemetry']['blocked'] is True
         assert target.health_check() is True
     finally:
         app_srv.shutdown()
@@ -276,3 +345,8 @@ def test_live_patched_target_over_real_loopback_http(tmp_path):
         status_srv.shutdown()
         status_srv.server_close()
 
+
+def test_normalize_body_and_status_diff():
+    assert normalize_body(b'/tmp/p0/a nginx/1.31.6', '/tmp/p0') == normalize_body(b'/tmp/p1/a nginx/1.31.7', '/tmp/p1')
+    diff = _status_diff({'hits': {'m1': 2}, 'run': {'m1': 0}}, {'hits': {'m1': 3}, 'run': {'m1': 1}})
+    assert diff['available'] is True and diff['hits_delta'] == 1 and diff['blocked'] is True

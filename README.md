@@ -84,26 +84,29 @@ python -m pytest tests/test_dsl.py tests/test_dsl_vm.py tests/test_dsl_resolve.p
 
 ### 2.1 工作流程
 
-1. **语料自动生成（`tools/patch_fuzz/mutator.py`）**
+1. **语料自动生成（`tools/patch_fuzz/mutator.py` + 可选 `llm_synth.py`）**
    - 解析已安装补丁 JSON 的 DSL AST（提取挂载符号、返回值、原子比较谓词与常量）；
-   - 解析目标 `nginx.conf` 的所有有效 `location`（自动跳过不可达的占位后端），结合种子请求自动生成 **Benign Fuzz 集**（路径/查询/方法/Header/合法 DAV 目标变异）；
-   - 保留原始 PoC 的触发路由骨架与多步序列，自动生成 **PoC 变体集**（路径长度梯度、URL 编码与路径规范化、Method 切换、`Destination` 等 Header 边界截断与完整 URI 形式、DSL 常量贴边变异）。
-2. **双进程执行与实时遥测（`tools/patch_fuzz/runner.py`）**
-   - $P_0$（未打补丁基线）若被 PoC 变体打崩会自动重启，继续完成后续样本差分；
-   - $P_1$（热补丁进程）支持两种运行形态：**托管安装模式**（自动启动进程并安装补丁）和 **Live 实时模式**（直接对接已经打好补丁的运行中 PID，配合 `install_patch.py --status-port` 读取每条请求的 `hits/run` 增量）；
-   - 响应体比较自动归一化 `nginx/<ver>` 与工作目录路径，消除临时目录差异造成的误报。
-3. **两项核心判定指标**
-   - **`benign_damaged / benign_total (%)`（正常功能损伤率）**：$P_0$ 正常响应但 $P_1$ 出现崩溃、超时挂死、状态码不一致或归一化响应体不一致的次数及占比；
-   - **`vuln_still_present`（漏洞是否仍存在）**：在 PoC 及变体中，只要任一请求导致 $P_1$ 崩溃（`patched_crash`）、超时挂死（`patched_hang`）、拦截后健康探针失败（`post_block_unhealthy`），或在非崩溃 UB 案例中绕过守卫并复现与基线相同的异常行为（`orig_poc_unblocked` / `unblocked_ub_variant`），即判定为 `YES` 并输出具体反例。
+   - 解析目标 `nginx.conf` 的所有有效 `location`（自动跳过不可达的占位后端），结合种子请求自动生成 **Benign Fuzz 集**；
+   - 保留原始 PoC 的触发路由骨架与多步序列，自动生成 **PoC 变体集**（路径长度梯度、URL 编码与规范化、Method 切换、**通用自定义 Header 值变异**、**Body/JSON/Chunked 变异**、DSL 常量贴边变异）；
+   - 可选 `--llm`（或 `--llm-seeds <cache.json>`）：启动前一次性调用 OpenAI 兼容接口，基于 `PoC + 补丁 DSL + nginx.conf` 生成针对性绕过与贴边正常种子。
+2. **Raw TCP HTTP 通道与两轮挂点反馈（`transport.py` + `runner.py`）**
+   - 底层使用原始 TCP Socket（`send_raw_http`），支持 Body、`Transfer-Encoding: chunked`、`raw_bytes_b64` 畸形报文与半包提前断连；
+   - $P_0$（未打补丁基线）支持指定独立的 **ASan/UBSan 编译版 Nginx**（`--baseline-binary` 或环境变量 `NGINX_1296_ASAN` / `NGINX_1316_ASAN`），崩溃后自动重启，并通过 `ASAN_OPTIONS=log_path=...` 捕获静默内存越界；
+   - $P_1$（真实非 ASan 热补丁进程）支持托管模式与 Live 模式，Round 1 过滤未命中挂点（`hits_delta == 0`）的无效变异，Round 2 围绕高价值父种子做聚焦二次变异。
+3. **核心判定指标**
+   - **`benign_damaged / benign_total (%)`（全局正常功能损伤率）** 与 **`hook_benign_dmg`（过钩正常损伤率，仅统计 `hits_delta > 0` 真正经过补丁函数的正常请求）**：若某条 Benign 变异意外触发 $P_0$ 崩溃/ASan，自动剔除出正常基数以防假误伤；
+   - **`vuln_still_present`（漏洞是否仍存在）**：在 PoC 及变体中，只要任一请求导致 $P_1$ 崩溃（`patched_crash`）、超时挂死（`patched_hang`）、拦截后健康探针失败（`post_block_unhealthy`）、逻辑断言违例（`assertion_violated`），或 $P_0$ 触发 ASan/崩溃/异常而 $P_1$ 未拦截（`asan_confirmed_bypass` / `unblocked_crash_variant` / `unblocked_ub_variant`），即判定为 `YES` 并输出具体反例。
 
 ### 2.2 命令行用法
 
 #### 模式 A：跑 `tests/benchmark/manifest.json` 中的 Nginx CVE
 
 ```sh
-# 批量跑 manifest.json 中的全部 4 个 Nginx CVE
+# 批量跑 manifest.json 中的全部 4 个 Nginx CVE（可选传 *_ASAN 启用 ASan-P0 漏洞放大）
 NGINX_1296=/path/to/nginx-1.29.6/objs/nginx \
 NGINX_1316=/path/to/nginx-1.31.6/objs/nginx \
+NGINX_1296_ASAN=/path/to/nginx-1.29.6-asan/objs/nginx \
+NGINX_1316_ASAN=/path/to/nginx-1.31.6-asan/objs/nginx \
 python -m tools.patch_fuzz \
     --out /tmp/fuzz-bench \
     --patch-tree . \
@@ -112,15 +115,16 @@ python -m tools.patch_fuzz \
     --max-poc 24 \
     --timeout 1.5
 
-# 单跑某一个 CVE，或使用 --patch 指定自定义/对照补丁
+# 单跑某一个 CVE，或使用 --patch / --llm / --llm-seeds / --baseline-binary
 python -m tools.patch_fuzz \
     --out /tmp/fuzz-one \
     --case CVE-2026-15176 \
     --patch runtime/dsl/patches/CVE-2026-15176.json \
+    --baseline-binary /path/to/nginx-1.31.6-asan/objs/nginx \
     --bridge build/frida-vm
 ```
 
-#### 模式 B：对接已安装热补丁的运行中进程（Live 模式）
+#### 模式 B：对接已安装热补丁的运行中进程（Live 模式，支持 `--poc-json` 导入任意 PoC）
 
 ```sh
 # 1) 启动热补丁安装器并开启本地只读状态端口
@@ -132,7 +136,7 @@ python demo/CVE-2026-15176/install_patch.py \
     --status-port 19090 \
     --duration 120 &
 
-# 2) 直接对运行中的热补丁进程做双进程自动 Fuzz
+# 2) 直接对运行中的热补丁进程做双进程自动 Fuzz（也可用 --poc-json 传入含自定义 Header/Body/多步序列的任意 PoC）
 python -m tools.patch_fuzz \
     --live-port <NGINX_PORT> \
     --live-pid <NGINX_PID> \
@@ -149,18 +153,18 @@ python -m tools.patch_fuzz \
     --out /tmp/fuzz-live
 ```
 
-运行完成后在终端输出摘要表，并在 `--out/fuzz-report.json` 保存详细反例与统计。
+运行完成后在终端输出摘要表，并在 `--out/fuzz-report.json` 保存详细反例、过钩覆盖与反馈统计。
 
-### 2.3 4 个真实 Nginx CVE 实测结果
+### 2.3 4 个真实 Nginx CVE 实测结果（ASan-$P_0$ vs 热补丁 $P_1$）
 
-在 x86-64 Linux（带 DWARF 调试信息的真实 `nginx-1.29.6` / `nginx-1.31.6` + `libebpf` bridge）上的实测结果：
+在 x86-64 Linux（$P_0$ 为 ASan+UBSan 版 `nginx-1.29.6` / `nginx-1.31.6`，$P_1$ 为普通带 DWARF 版 + `libebpf` 热补丁）上的实测结果：
 
-| 案例 | 正常功能被伤 | 漏洞是否仍存在 | 实测结论 |
-|---|---|---|---|
-| `CVE-2026-15176` | `0/24 (0.0%)` | `NO` | 23 条 PoC 变体中 $P_0$ 崩溃 14 次，$P_1$ 全部拦截且正常功能无伤 |
-| `CVE-2026-27654` | `0/24 (0.0%)` | `YES (unblocked_ub_variant)` | 24 条变体拦截 20 条，但检出真实补丁绕过：`Destination: http://127.0.0.1/dav` 因补丁写死 `start = 0` 未剥离 scheme/host 前缀而绕过长度检查 |
-| `CVE-2026-42945` | `24/24 (100.0%)` | `NO` | 漏洞不再触发 `SIGABRT`，但检出 `if (true) return 500` 造成 100% 正常功能受损 |
-| `CVE-2026-93479` | `12/24 (50.0%)` | `YES (patched_hang)` | 检出只返 `-1` 不写 `e->ip` 导致脚本请求死循环挂死，同时 50% 正常请求受损 |
+| 案例 | 全局正常被伤 | 过钩正常被伤 | 漏洞是否仍存在 | 实测结论 |
+|---|---|---|---|---|
+| `CVE-2026-15176` | `0/24 (0.0%)` | `0/12 (0.0%)` | `NO` | 24 条 PoC 变体在 ASan-$P_0$ 触发 20 次崩溃/19 次 ASan 报告，$P_1$ 全部拦截且 12 条过钩正常请求无伤 |
+| `CVE-2026-27654` | `0/24 (0.0%)` | `0/12 (0.0%)` | `YES (unblocked_crash_variant)` | ASan-$P_0$ 将静默 UB 放大为 13 次真实崩溃；检出 `Destination: http://127.0.0.1/dav` 及反馈派生的共 5 个绕过变体（补丁写死 `start = 0` 未剥离 scheme/host） |
+| `CVE-2026-42945` | `24/24 (100.0%)` | `24/24 (100.0%)` | `NO` | 漏洞不再崩溃，但检出 `if (true) return 500` 造成 100% 正常功能受损 |
+| `CVE-2026-93479` | `12/24 (50.0%)` | `12/13 (92.3%)` | `YES (patched_hang)` | 检出只返 `-1` 不写 `e->ip` 导致脚本请求死循环挂死，92.3% 过钩正常请求受损 |
 
 ---
 
@@ -290,10 +294,12 @@ runtime/
 third_party/libebpf/   用户态 eBPF VM、校验器与 map 实现
 
 tools/
-  patch_fuzz/          双进程（P0 vs P1）PoC + 补丁自动功能 Fuzz 模块
-    mutator.py         基于 PoC、nginx.conf 与 DSL AST 的语料生成器
-    runner.py          双进程执行器（含基线自愈与 Live 遥测）及差分 Oracle
-    __main__.py        CLI 入口（Benchmark 模式 & Live 模式）
+  patch_fuzz/          双进程（P0 [可选ASan] vs P1）PoC + 补丁自动功能 Fuzz 模块
+    transport.py       Raw TCP HTTP 发送器（Body / Chunked / 畸形报文 / 半包断连）
+    mutator.py         基于 PoC、nginx.conf 与 DSL AST 的通用语料与反馈变异器
+    llm_synth.py       可选启动前一次性 LLM 语义种子合成与缓存加载
+    runner.py          双进程执行器（ASan-P0 放大、过钩统计、两轮挂点反馈、差分 Oracle）
+    __main__.py        CLI 入口（Benchmark 模式 & Live/--poc-json 模式）
   bench_http_load.py   HTTP 压测工具
 
 demo/
