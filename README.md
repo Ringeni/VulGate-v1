@@ -1,286 +1,207 @@
 # VulGate-v1
 
-VulGate-v1 的主链是：
+VulGate-v1 是一个面向运行中用户态进程的热补丁原型与验证框架，主链为：
 
 ```text
 JSON DSL 补丁
-  ↓ parser.py
-PatchSpec / MountSpec（behavior 为 C 函数）
-  ↓ vm.py
-Shadow VM 字节码
-  ↓ resolve.py + x86.py + dwarf_local.py + dwarf_types.py
-绝对地址 / callsite / caller local / 结构体成员偏移
-  ↓ vm_run.py
-Frida bridge（vulgate_frida.so）
-  ↓ Interceptor.attach / Interceptor.replace
-运行中的用户态进程
+  ↓ runtime/dsl/parser.py
+PatchSpec / MountSpec（behavior 为受限 C 函数子集）
+  ↓ runtime/dsl/vm.py
+eBPF 字节码（基于 third_party/libebpf 执行与校验）
+  ↓ runtime/dsl/resolve.py + x86.py + dwarf_local.py + dwarf_types.py
+符号地址 / callsite / caller local / DWARF 结构体成员偏移
+  ↓ runtime/dsl/vm_run.py + build/frida-vm/vulgate_frida.so
+Frida Interceptor.attach / Interceptor.replace → 运行中的目标进程
+  ↓ tools/patch_fuzz/（双进程 P0 vs P1 自动功能 Fuzz）
+正常功能损伤率 & 漏洞残留/绕过检查
 ```
 
-目标是：
+核心目标：
 
-> 输入一个 DSL 补丁，编译成 VM 字节码，自动解析符号和位置，安装到真实进程，并由 VM 返回 PASS/BLOCK。
+> 输入一份声明式 JSON DSL 热补丁，编译为 `libebpf` Shadow VM 字节码，在安装期自动解析符号与 DWARF 字段偏移并热挂载到运行中进程；随后围绕已知 PoC 与已安装补丁执行双进程自动 Fuzz，快速检验补丁是否伤及正常功能以及漏洞是否仍可被变体绕过。
 
-独立 `libffi + funchook` 原型在当前仓库的 `ffi-backend` 分支，尚未合入 `main`。
+> 注：独立 `libffi + funchook` 后端原型位于 `ffi-backend` 分支；形式化符号验证原型位于 `symbolic-verification` 分支。
 
 ---
 
-## 1. DSL → VM 主链实现
+## 1. 快速开始
 
-### 1.1 解析
+### 1.1 环境准备
 
-`runtime/dsl/parser.py`
-
-把 JSON 补丁解析成：
-
-```text
-PatchSpec
-  actions: dict[str, ActionSpec]   # 由 behavior 的 return 常量推导
-  maps:    dict[str, MapSpec]
-  mounts:  list[MountSpec]
-```
-
-每个 mount 包含：
-
-```text
-id / location / args / return_type
-type: intercept | read            # 原 read_point
-behavior（C 函数 AST）
-global_names / local_names / field_names
-```
-
-### 1.2 编译
-
-`runtime/dsl/vm.py`
-
-每个 mount 编译成一个 VM 程序。
-
-值表达式编译到寄存器/helper：
-
-```text
-argN                 → GET_ARG
-global("sym")        → 安装期解析成绝对地址常量
-field("S","m")       → 安装期解析成成员字节偏移常量
-vg_read_u8/u16/u32/u64/pointer
-                     → SAFE_READ_* helper
-算术 / 位运算         → ALU 指令
-map_set/map_get      → MAP_SET / MAP_GET
-map_present(...)     → MAP_PRESENT
-map_take(...)        → MAP_GET + consume
-local("x")           → 从 caller frame 读取
-```
-
-条件编译成跳转：
-
-```text
-if / == / != / < / <= / > / >= / && / || / !
-  ↓
-条件分支 + block/pass 标签
-
-return <常量>   → r0 = BLOCK, exit（常量即动作返回值）
-自然结束        → r0 = PASS, exit
-```
-
-VM 的返回值：
-
-```text
-SHADOW_PASS     0
-SHADOW_BLOCK    1
-SHADOW_UNKNOWN  2
-SHADOW_VM_ERROR 3
-```
-
-### 1.3 位置解析
-
-`runtime/dsl/resolve.py`
-
-负责：
-
-1. 从 `/proc/<pid>/maps` 找到 module 路径与 load base；
-2. 用 `nm` 解析符号；
-3. 把 module-relative offset 转成绝对地址；
-4. 解析 `global("...")`；
-5. 对 `callsite` / `line` 位置调用 `x86.py`；
-6. 对 `local()` 调用 `dwarf_local.py`；
-7. 对 `field("Struct","member")` 调用 `dwarf_types.py`，从目标 ELF 的 DWARF 取成员偏移。
-
-`runtime/dsl/x86.py` 当前只支持 x86-64：
-
-```text
-nm -S + objdump call 扫描 + addr2line
-DWARF decoded line
-```
-
-支持的位置写法：
-
-```text
-location: symbol="fn", args=[pointer], return=int64
-
-location: offset=0x1234
-
-location: callsite(
-    module="libpd_brotli.so",
-    caller="BrotliDecoderDecompressStream",
-    callee="WriteRingBuffer",
-    line=2426
-)
-
-location: line(file="decode.c", line=2426)
-
-location: address(module="libpd_brotli.so", offset=0x1234)
-```
-
-`runtime/dsl/dwarf_local.py` 读取：
-
-```text
-DW_TAG_variable
-DW_TAG_formal_parameter
-DW_AT_location
-  DW_OP_fbreg / DW_OP_reg / DW_OP_breg / DW_OP_const / deref
-```
-
-`DW_OP_fbreg` 按子程序的 `DW_AT_frame_base` 换算：若 frame base 是
-`DW_OP_call_frame_cfa`，用序言推 CFA（`push rbp; mov rsp,rbp` → `rbp+16`，
-否则 `rsp + pushes + sub`）。当前支持 exprloc；loclist 还没有实现。
-
-### 1.4 安装
-
-`runtime/dsl/vm_run.py`
-
-先构建 Frida bridge：
+Linux x86-64 环境需具备 `cc`/`gcc`、Python 3.10+ 及依赖：
 
 ```sh
-python -m runtime.frida.build
+pip install -r requirements-dsl.txt -r requirements-frida.txt -r requirements-dev.txt
 ```
 
-产物：
-
-```text
-build/frida-vm/vulgate_frida.so
-```
-
-安装流程：
-
-1. 编译 bridge（包含 `runtime/vm.c`）；
-2. 对每个 mount：
-   - `vg_program_create(bytecode)`；
-   - observer：`Interceptor.attach`；
-   - guard：`Interceptor.replace`；
-   - 用 `NativeFunction` 调用 `vg_run_with_maps`；
-   - BLOCK：返回 action；
-   - PASS：调用原函数；
-3. 输出 target / hits / run。
-
-安装器使用 `NativeFunction` 和显式 `int64`，不依赖 `SystemFunction` 的 `{value, errno}` 包装。
-
-### 1.5 VM 与 map
-
-`runtime/vm.c`
-
-Shadow VM 是 eBPF 子集解释器：
-
-```text
-shadow_ctx {
-  args[6];
-  regs[16];
-  maps / map_count;
-}
-
-run_ebpf_vm(ctx, program, stats)
-```
-
-helper：
-
-```text
-GET_ARG
-SAFE_READ_U8/U16/U32/U64
-GET_REG
-SCRATCH_LOAD / SCRATCH_STORE
-MAP_SET
-MAP_GET
-MAP_PRESENT
-MAP_DELETE
-```
-
-map 是程序级对象：
-
-```text
-vg_map_pool_create
-vg_run_with_maps
-```
-
-observer 和 guard 共享同一个 map pool。
-
----
-
-## 2. 用法
-
-### 2.1 构建 bridge
+### 1.2 编译 `libebpf` + Frida Bridge
 
 ```sh
-python -m runtime.frida.build
+python -m runtime.frida.build --output build/frida-vm
+# 或 make build-vm
 ```
 
-### 2.2 检查 DSL
+产物位于 `build/frida-vm/vulgate_frida.so`（内嵌 `runtime/vm.c` 与 `third_party/libebpf`）。
+
+### 1.3 校验与安装 DSL 补丁
 
 ```sh
+# 仅静态检查 DSL 语法与编译
 python -m runtime.dsl.run \
-    --dsl runtime/dsl/patches/CVE-2026-42945.json \
+    --dsl runtime/dsl/patches/CVE-2026-15176.json \
     --check
-```
 
-### 2.3 安装到运行中进程
-
-```sh
+# 热安装到运行中的进程
 python -m runtime.dsl.run \
-    --dsl runtime/dsl/patches/CVE-2026-42945.json \
-    --pid 1234 \
+    --dsl runtime/dsl/patches/CVE-2026-15176.json \
+    --pid <PID> \
+    --bridge-dir build/frida-vm \
     --duration 30
-```
 
-### 2.4 spawn 并安装
-
-```sh
+# 或 spawn 启动并安装
 python -m runtime.dsl.run \
     --dsl runtime/dsl/patches/CVE-2026-15176.json \
     --spawn ./nginx \
+    --bridge-dir build/frida-vm \
     --duration 30
 ```
 
-### 2.5 显式指定 bridge
+注意：让 `--duration` 自然结束或用 `SIGINT` 优雅退出，避免用 `SIGKILL` 强行中断 Frida detach。
+
+### 1.4 运行单元测试
 
 ```sh
-python -m runtime.dsl.run \
-    --dsl patch.json \
-    --pid 1234 \
-    --bridge-dir build/frida-vm
+python -m pytest tests/test_dsl.py tests/test_dsl_vm.py tests/test_dsl_resolve.py tests/test_dsl_x86.py tests/test_patch_fuzz.py -v
 ```
-
-注意：
-
-- 让 `--duration` 自然到期，不要用 `pkill` 强行结束；
-- 强行中断 Frida detach 可能破坏目标进程；
-- 当前没有常驻 daemon / uninstall 子命令。
 
 ---
 
-## 3. DSL 功能与格式
+## 2. 补丁安装后双进程自动 Fuzz（`tools/patch_fuzz/`）
 
-### 3.1 补丁结构
+传统补丁验收只回放单个原始 PoC 和几条固定正常请求，容易漏掉**过宽误伤（over-blocking）**、**变体绕过（incomplete patch）**以及**提前返回导致的挂死/状态破坏**。
 
-一个补丁是一个 JSON 文件，`mounts` 为挂载点数组：
+`tools/patch_fuzz/` 实现了一个面向研究验证的轻量级**双进程（$P_0$ 未打补丁基线 vs $P_1$ 热补丁进程）自动功能 Fuzz 模块**，**不依赖官方修复版**，适合真实 0-day 热修复场景。
+
+### 2.1 工作流程
+
+1. **语料自动生成（`tools/patch_fuzz/mutator.py`）**
+   - 解析已安装补丁 JSON 的 DSL AST（提取挂载符号、返回值、原子比较谓词与常量）；
+   - 解析目标 `nginx.conf` 的所有有效 `location`（自动跳过不可达的占位后端），结合种子请求自动生成 **Benign Fuzz 集**（路径/查询/方法/Header/合法 DAV 目标变异）；
+   - 保留原始 PoC 的触发路由骨架与多步序列，自动生成 **PoC 变体集**（路径长度梯度、URL 编码与路径规范化、Method 切换、`Destination` 等 Header 边界截断与完整 URI 形式、DSL 常量贴边变异）。
+2. **双进程执行与实时遥测（`tools/patch_fuzz/runner.py`）**
+   - $P_0$（未打补丁基线）若被 PoC 变体打崩会自动重启，继续完成后续样本差分；
+   - $P_1$（热补丁进程）支持两种运行形态：**托管安装模式**（自动启动进程并安装补丁）和 **Live 实时模式**（直接对接已经打好补丁的运行中 PID，配合 `install_patch.py --status-port` 读取每条请求的 `hits/run` 增量）；
+   - 响应体比较自动归一化 `nginx/<ver>` 与工作目录路径，消除临时目录差异造成的误报。
+3. **两项核心判定指标**
+   - **`benign_damaged / benign_total (%)`（正常功能损伤率）**：$P_0$ 正常响应但 $P_1$ 出现崩溃、超时挂死、状态码不一致或归一化响应体不一致的次数及占比；
+   - **`vuln_still_present`（漏洞是否仍存在）**：在 PoC 及变体中，只要任一请求导致 $P_1$ 崩溃（`patched_crash`）、超时挂死（`patched_hang`）、拦截后健康探针失败（`post_block_unhealthy`），或在非崩溃 UB 案例中绕过守卫并复现与基线相同的异常行为（`orig_poc_unblocked` / `unblocked_ub_variant`），即判定为 `YES` 并输出具体反例。
+
+### 2.2 命令行用法
+
+#### 模式 A：跑 `tests/benchmark/manifest.json` 中的 Nginx CVE
+
+```sh
+# 批量跑 manifest.json 中的全部 4 个 Nginx CVE
+NGINX_1296=/path/to/nginx-1.29.6/objs/nginx \
+NGINX_1316=/path/to/nginx-1.31.6/objs/nginx \
+python -m tools.patch_fuzz \
+    --out /tmp/fuzz-bench \
+    --patch-tree . \
+    --bridge build/frida-vm \
+    --max-benign 24 \
+    --max-poc 24 \
+    --timeout 1.5
+
+# 单跑某一个 CVE，或使用 --patch 指定自定义/对照补丁
+python -m tools.patch_fuzz \
+    --out /tmp/fuzz-one \
+    --case CVE-2026-15176 \
+    --patch runtime/dsl/patches/CVE-2026-15176.json \
+    --bridge build/frida-vm
+```
+
+#### 模式 B：对接已安装热补丁的运行中进程（Live 模式）
+
+```sh
+# 1) 启动热补丁安装器并开启本地只读状态端口
+python demo/CVE-2026-15176/install_patch.py \
+    --repo . \
+    --patch runtime/dsl/patches/CVE-2026-15176.json \
+    --pid <NGINX_PID> \
+    --bridge build/frida-vm \
+    --status-port 19090 \
+    --duration 120 &
+
+# 2) 直接对运行中的热补丁进程做双进程自动 Fuzz
+python -m tools.patch_fuzz \
+    --live-port <NGINX_PORT> \
+    --live-pid <NGINX_PID> \
+    --live-root <NGINX_ROOT> \
+    --status-port 19090 \
+    --binary /path/to/nginx-1.31.6/objs/nginx \
+    --conf <NGINX_ROOT>/nginx.conf \
+    --patch runtime/dsl/patches/CVE-2026-15176.json \
+    --case-id CVE-2026-15176 \
+    --poc-path /a-very-long-prefix/file.txt \
+    --benign-path /plain \
+    --benign-path '/value?name=ordinary' \
+    --benign-path /files/file.txt \
+    --out /tmp/fuzz-live
+```
+
+运行完成后在终端输出摘要表，并在 `--out/fuzz-report.json` 保存详细反例与统计。
+
+### 2.3 4 个真实 Nginx CVE 实测结果
+
+在 x86-64 Linux（带 DWARF 调试信息的真实 `nginx-1.29.6` / `nginx-1.31.6` + `libebpf` bridge）上的实测结果：
+
+| 案例 | 正常功能被伤 | 漏洞是否仍存在 | 实测结论 |
+|---|---|---|---|
+| `CVE-2026-15176` | `0/24 (0.0%)` | `NO` | 23 条 PoC 变体中 $P_0$ 崩溃 14 次，$P_1$ 全部拦截且正常功能无伤 |
+| `CVE-2026-27654` | `0/24 (0.0%)` | `YES (unblocked_ub_variant)` | 24 条变体拦截 20 条，但检出真实补丁绕过：`Destination: http://127.0.0.1/dav` 因补丁写死 `start = 0` 未剥离 scheme/host 前缀而绕过长度检查 |
+| `CVE-2026-42945` | `24/24 (100.0%)` | `NO` | 漏洞不再触发 `SIGABRT`，但检出 `if (true) return 500` 造成 100% 正常功能受损 |
+| `CVE-2026-93479` | `12/24 (50.0%)` | `YES (patched_hang)` | 检出只返 `-1` 不写 `e->ip` 导致脚本请求死循环挂死，同时 50% 正常请求受损 |
+
+---
+
+## 3. 实时热补丁 Demo（`demo/CVE-2026-15176/`）
+
+[`demo/CVE-2026-15176/`](demo/CVE-2026-15176/README.md) 演示真实内存安全漏洞 `CVE-2026-15176`（nginx `alias + rewrite` 路径长度不匹配导致 `SIGSEGV`）的端到端热修复、实时自动 Fuzz 与性能开销分解：
+
+- **Phase A**：漏洞版 `nginx 1.31.6` 收到 `GET /a-very-long-prefix/file.txt` 真实崩溃（`SIGSEGV`）；
+- **Phase B**：在运行中的 `nginx 1.31.6` 进程上在线安装 `CVE-2026-15176.json`，原 PoC 被安全拦截返回 `200` 且进程存活；
+- **Phase B2（自动 Fuzz）**：直接对 Phase B 中已打补丁的运行中 Nginx 进程执行双进程自动功能 Fuzz，输出正常功能损伤率与漏洞残留结论（可通过 `SKIP_FUZZ=1` 跳过，`FUZZ_MAX_BENIGN` / `FUZZ_MAX_POC` 调样本数）；
+- **Phase C**：官方修复版 `nginx 1.31.7` 行为对照；
+- **Phase D**：多目标交错压测，将总开销拆解为 Frida 拦截、守卫逻辑与 VM 执行三部分（详见 [`demo/CVE-2026-15176/PERF-RESULTS.md`](demo/CVE-2026-15176/PERF-RESULTS.md)）。
+
+运行方式：
+
+```sh
+cd demo/CVE-2026-15176
+REPO=/path/to/VulGate-v1 \
+PYTHON=/path/to/python \
+BRIDGE=/path/to/build/frida-vm \
+NGINX_VULN=/path/to/nginx-1.31.6/objs/nginx \
+NGINX_REF=/path/to/nginx-1.31.7/objs/nginx \
+bash run.sh
+```
+
+---
+
+## 4. DSL 补丁格式与 `libebpf` Shadow VM
+
+### 4.1 补丁结构
+
+每个补丁是一个 JSON 文件，`mounts` 为挂载点数组：
 
 ```json
 {
   "mounts": [
     {
       "id": "CVE-2026-15176/ngx_http_map_uri_to_path",
-      "location": {
-        "symbol": "ngx_http_map_uri_to_path",
-        "args": ["pointer", "pointer", "pointer", "uint64"],
-        "return": "pointer"
-      },
+      "location": "ngx_http_map_uri_to_path",
       "type": "intercept",
-      "behavior": "int64_t guard(void * a0, void * a1, void * a2, uint64_t a3) {\n    if (a0 == 0) {\n        return 500;\n    }\n}"
+      "behavior": "void * ngx_http_map_uri_to_path(void * a0, void * a1, void * a2, uint64_t a3) {\n    uint64_t alias = vg_read_u64(vg_read_pointer(vg_read_pointer(a0 + 40) + vg_read_u64(global(\"ngx_http_core_module\") + 0) * 8) + 112);\n    uint64_t flags = vg_read_u8(a0 + field(\"ngx_http_request_t\", \"uri_changed\"));\n    if (alias != 0 && (flags & 32) != 0) {\n        return NULL;\n    }\n}"
     }
   ]
 }
@@ -288,272 +209,99 @@ python -m runtime.dsl.run \
 
 | 字段 | 说明 |
 |---|---|
-| `id` | 挂载点标识，同时是动作名；省略时用 behavior 的函数名 |
-| `location` | `symbol` / `{module, symbol, args, return}` / `callsite` / `line` / `offset` |
-| `type` | `intercept`（替换入口、可拦截）或 `read`（观测点、只写 map） |
-| `behavior` | C 函数；`return <常量>` 即拦截动作，自然结束即 PASS |
+| `id` | 挂载点标识；省略时默认取 `behavior` 函数名 |
+| `location` | 支持 `"symbol"`、`"module!symbol"`、或对象 `{module, symbol, args, return}` / `{caller, callee, line}` / `{file, line}` / `{module, offset}` |
+| `type` | `intercept`（替换入口、可提前拦截返回）或 `read`（只读观测点、仅写共享 map） |
+| `behavior` | 受限 C 函数体；`return <常量>` 触发 `SHADOW_BLOCK` 并向调用者返回该常量，自然结束触发 `SHADOW_PASS` 并调用原函数 |
 
-**动作就是 behavior 的返回值**：所有 `return` 必须是同一个常量（例如 `-9`、
-`400`、`500`），BLOCK 时原函数不执行、调用者收到该常量。`return_type` 支持
-`void / int / uint / int64 / uint64 / pointer / string`；VM 只读，不支持 action writes。
-
-### 3.2 location
-
-```text
-"location": "ngx_http_rewrite_handler"
-
-"location": {"module": "libpd_brotli.so", "symbol": "WriteRingBuffer",
-              "args": ["pointer", "pointer", "pointer", "pointer", "int"],
-              "return": "int"}
-
-"location": {"module": "libpd_brotli.so",
-              "caller": "BrotliDecoderDecompressStream", "callee": "WriteRingBuffer"}
-
-"location": {"file": "decode.c", "line": 2426}
-
-"location": {"module": "libfoo.so", "offset": 2874}
-```
-
-不写 `offset` 时由 `resolve.py` 从符号/调用点/源码行解析模块内偏移，再加 module base。
-
-### 3.3 behavior 语句与表达式
-
-behavior 是 C 函数体的子集：局部变量声明/赋值、`if/else`、固定上界 `for`、`return`，
-以及：
+### 4.2 支持的内置原语与约束
 
 ```c
 arg0, arg1, ...                     // 目标函数实参
-vg_read_u8/u16/u32/u64/pointer(x)   // 安全读，失败返回 -1
-vg_read_s8/s16/s32/s64(x)           // 按宽度读，不做符号扩展
-global("symbol")                    // 安装期解析绝对地址
-field("Struct", "member")           // 安装期解析成员偏移（支持 "a.b" 嵌套）
-local("name")                       // caller 局部变量（DWARF）
+vg_read_u8/u16/u32/u64/pointer(x)   // 安全只读内存访问（失败返回 SHADOW_UNKNOWN）
+vg_read_s8/s16/s32/s64(x)           // 按宽度读取（零扩展）
+global("symbol")                    // 安装期解析全局符号绝对地址
+field("Struct", "member")           // 安装期从 DWARF 解析成员字节偏移（支持 "a.b" 嵌套与 typedef）
+local("name")                       // 读取 caller 局部变量（DWARF exprloc）
 map_set / map_get / map_take / map_present
-m[key] = v;  x = m[key];            // map 的索引写法
+m[key] = v;  x = m[key];            // 程序级共享 eBPF hash map（由 libebpf 提供）
 ```
 
-表达式支持算术、位运算、比较、逻辑和类型转换。**没有 `->` / `.`**：成员访问写成
-`base + field("Struct","member")`；指针跨层要拆成多步 `vg_read_pointer` + `field()`。
+- **无 `->` / `.` 语法**：成员访问写为 `base + field("Struct", "member")`，多层指针解引用拆成多步 `vg_read_pointer`；
+- **有界 `for` 循环**：支持 `for (uint64_t i = 0; i < N; i++)`（编译期常量上界 `1..256`，不支持嵌套）；
+- **Shadow VM 后端**：`runtime/vm.c` 基于 `third_party/libebpf` 实现字节码校验、沙箱执行与共享 hash map；决策返回值为 `SHADOW_PASS (0)`、`SHADOW_BLOCK (1)`、`SHADOW_UNKNOWN (2)`、`SHADOW_VM_ERROR (3)`（当前安装器仅对 `1` 执行拦截返回，其余放行）。
 
-### 3.4 有界 for 循环
+---
 
-```c
-for (uint64_t i = 0; i < 64; i++) {
-    if (i < alias && vg_read_u8(base + i) == 63) {
-        found = 1;
-    }
-}
-```
+## 5. Benchmark 与补丁集合
 
-约束：上界是编译期常量、从 0 开始、`i++`、1..256 次、不支持嵌套循环；循环体可读写
-局部变量与 map。VM 生成有界后向跳转，不展开。
-
-### 3.5 `field()`：用字段名代替硬编码偏移
-
-```c
-uint64_t size = vg_read_u32(s + field("BrotliDecoderStateStruct", "ringbuffer_size"));
-```
-
-安装期由 `dwarf_types.py` 在目标 ELF 的 DWARF 中把 `(结构名, 成员路径)` 解析成字节
-偏移，写进 case IR 并编译成立即数。支持结构 tag 名与 typedef 名、点号嵌套：
-
-```text
-field("BrotliDecoderStateStruct", "ringbuffer")     → 136
-field("BrotliDecoderStateStruct", "br.next_in")     → 24
-field("ngx_http_request_t", "uri.len")              → 856
-```
-
-结构不存在、成员不存在、位域、以及"指针/数组成员后面还要继续取成员"都会显式报错，
-不会静默读错字段。代价是目标必须带 DWARF。
-
-### 3.6 read point / map（可选）
-
-`read` 型挂载点用 `Interceptor.attach` 安装，只写 map；`intercept` 型可读同一 map：
-
-```json
-{
-  "maps": [{"name": "state", "capacity": 16}],
-  "mounts": [
-    {
-      "id": "observe",
-      "location": {"caller": "fn", "callee": "fn_inner"},
-      "type": "read",
-      "behavior": "int observe(uint64_t a0) {\n    state[a0] = arg1;\n}"
-    }
-  ]
-}
-```
-
-- observer 与 guard 共享 `vg_map_pool_create` 创建的 map；
-- 字符串 key 编译期映射成 u64，动态 key 直接用 `argN`；
-- `map_take` 读取后删除，`map_present` 只判存在；
-- map 是程序级全局，没有 thread-scoped 分片。
-
-**当前 20 个交付补丁都只用 intercept，不用 read point 和 map**：判定所需的字段全部
-来自被挂函数自身状态，单入口替换即可覆盖它的全部调用点。
-
-### 3.7 代表性补丁：CVE-2026-111497
-
-旧版用"callsite observer + map + 常量容量 8"建模，在真实库上环条件永远不成立；现在
-改为按 `WriteRingBuffer`/`UnwrittenBytes` 的真实字段与语义自洽判定：
-
-```json
-{
-  "mounts": [
-    {
-      "id": "refill_capacity",
-      "location": {"module": "libpd_brotli.so", "symbol": "WriteRingBuffer",
-                    "args": ["pointer", "pointer", "pointer", "pointer", "int"],
-                    "return": "int"},
-      "type": "intercept",
-      "behavior": "int64_t refill_capacity(void * s, void * available_out, void * next_out, void * total_out, int force) {\n    if (s == 0) {\n        return -9;\n    }\n    uint64_t rb = vg_read_pointer(s + field(\"BrotliDecoderStateStruct\", \"ringbuffer\"));\n    uint64_t size = vg_read_u32(s + field(\"BrotliDecoderStateStruct\", \"ringbuffer_size\"));\n    uint64_t mask = vg_read_u32(s + field(\"BrotliDecoderStateStruct\", \"ringbuffer_mask\"));\n    uint64_t pos = vg_read_u32(s + field(\"BrotliDecoderStateStruct\", \"pos\"));\n    uint64_t rounds = vg_read_u64(s + field(\"BrotliDecoderStateStruct\", \"rb_roundtrips\"));\n    uint64_t ppos = vg_read_u64(s + field(\"BrotliDecoderStateStruct\", \"partial_pos_out\"));\n    if (rb == 0 || size == 0) {\n        return -9;\n    }\n    if (mask + 1 != size) {\n        return -9;\n    }\n    uint64_t base = pos;\n    if (pos > size) {\n        base = size;\n    }\n    uint64_t produced = base + rounds * size;\n    if (produced < ppos) {\n        return -9;\n    }\n    uint64_t unwritten = produced - ppos;\n    uint64_t avail = 0;\n    if (available_out != 0) {\n        avail = vg_read_u64(available_out);\n    }\n    uint64_t n = unwritten;\n    if (avail < n) {\n        n = avail;\n    }\n    if ((ppos & mask) + n > size) {\n        return -9;\n    }\n}"
-    }
-  ]
-}
-```
-
-真实 `libpd_brotli.so` 上验证：
-
-```text
-正常流（两种调度）    基线 == 打补丁，67 次命中判定全为 PASS
-构造越界态（ppos 超前）基线 SIGSEGV，打补丁返回 -9 且进程存活
-合法态、非原 callsite  正常放行（不再 fail-closed 误拦）
-```
-
-## 4. 20 个漏洞补丁
-
-`runtime/dsl/patches/` 收集了 20 个案例的 DSL 补丁。**旧版 README 中的"已验证"状态来自
-自研 spec 驱动的测试，不再作为验证依据**：那些 spec 存在陈旧 fixture、benign seed 与 PoC
-相同的自相矛盾案例，以及错误的字段偏移（详见 `tests/benchmark/README.md`）。
-
-当前唯一可信的验证口径是 [`tests/benchmark/`](tests/benchmark/README.md)：只有
-"baseline 真实崩溃/行为分歧、reference 健康、benign 控件一致"的案例才被采纳。
-目前可复现并已测的 nginx 案例：
-
-| 案例 | baseline | reference (1.31.7) | DSL 补丁 |
-|---|---|---|---|
-| CVE-2026-15176 | SIGSEGV (-11) | 200 | 通过 |
-| CVE-2026-27654 | 垃圾路径 404（UB） | 400 | 通过 |
-| CVE-2026-42945 | SIGABRT (-6) | 200 | 不通过：caller 级守卫把 benign 也 500 |
-| CVE-2026-93479 | SIGABRT (-6) | 健康 | 不通过：只读 action 写不了 `e->ip`，脚本请求挂死 |
-
-其余 nginx 案例（60005/9256/97205/42055/42533）在真实二进制上无法复现
-baseline/reference 差异，暂不宣称已验证；httpd/PHP/brotli 需按同一标准补建 benchmark。
-
-可选变体：`runtime/dsl/patches_narrow/` 是在不放弃目标拦截的前提下降低 over-block 的
-收窄版本（109619、63292）；`patches_alt/`、`patches_fine/` 是 93479 的旧粒度变体，保留仅作参考。
-
-## 5. DSL → VM → Frida 性能
-
-测试环境：
-
-```text
-nginx: 1.31.6, master_process off
-injector: Frida 17.26.2 / Python 3.12
-请求: GET /rewrite/ordinary
-补丁: CVE-2026-42945
-负载: 32 线程，5 s 采样
-```
-
-方法：
-
-- baseline / VM 各跑 5 次；
-- 取中位数，并给 min–max；
-- 每次前 warm-up；
-- VM 安装后等待 2 s；
-- patch 自然结束，不强制 pkill。
-
-结果：
-
-| 模式 | RPS 中位数 | RPS min–max | p95 中位数 | p99 中位数 | HTTP |
-|---|---:|---:|---:|---:|---|
-| baseline | 974.34 | 900.77–1045.92 | 70.82 ms | 98.76 ms | 302 |
-| DSL→VM→Frida | 864.97 | 853.58–975.07 | 78.43 ms | 103.13 ms | 500 |
-
-结论：
-
-```text
-RPS:  -11.2%
-p95:  70.82 ms → 78.43 ms
-p99:  98.76 ms → 103.13 ms
-```
-
-注意：
-
-- baseline 自身波动约 ±7%；
-- 该补丁把 302 改成 500，业务路径不同，RPS 差异不完全等于纯 hook 开销；
-- 但 VM 相对 baseline 的方向在 5 次运行中稳定；
-- 当前未做 CPU 绑核。
-
-更完整结果见 [`PERFORMANCE.md`](PERFORMANCE.md)。
-
-### 5.1 补丁安装耗时
-
-同一 nginx 进程、已有 `build/frida-vm/vulgate_frida.so`、`CVE-2026-42945`：
-
-```text
-resolve + compile（5 次）:
-  median 27.75 ms
-  min    26.05 ms
-  max    48.70 ms
-
-CLI 端到端安装（5 次）:
-  0.50–0.52 s
-  median 0.51 s
-```
-
-说明：
-
-- `resolve + compile` 是纯 Python 的 DSL 解析、符号/地址解析和字节码编译；
-- CLI 端到端还包括 Python 启动、Frida attach、bridge 加载和 detach；
-- 测试使用 `--duration 0.1`，不是长驻安装。
-
-安装耗时命令：
+- `runtime/dsl/patches/` 收录了 20 个 CVE 的 JSON DSL 补丁；`runtime/dsl/patches_narrow/` 提供部分收窄误拦的变体（如 `CVE-2026-109619`、`CVE-2026-63292`、`CVE-2026-111497-block-switch`）；`patches_alt/` 与 `patches_fine/` 为 `CVE-2026-93479` 的历史对照变体。
+- [`tests/benchmark/`](tests/benchmark/README.md) 是以真实二进制行为为唯一真值的 Nginx benchmark（baseline vs reference `nginx 1.31.7` vs DSL 补丁）：
 
 ```sh
-/usr/bin/time -f '%e' \
-  python -m runtime.dsl.run \
-  --pid <pid> \
-  --dsl runtime/dsl/patches/CVE-2026-42945.json \
-  --duration 0.1
+python tests/benchmark/run_nginx_benchmark.py \
+    --out /tmp/benchmark-run \
+    --patch-tree . \
+    --bridge build/frida-vm
 ```
 
 ---
 
-## 6. 当前限制
+## 6. 性能开销概览
 
-- VM 只读，不支持 action writes（`e->ip`/`e->status` 这类错误路径无法复刻）；
-- 无 `->` / `.`；成员访问用 `field("Struct","member")`，指针跨层需多步 `vg_read_*`；
-- `field()` 支持位域成员（返回所在字节），但不支持匿名成员与数组下标；要求目标带 DWARF；
-- `for` 只支持固定常量上界、从 0 开始、`i++`、≤256 次，不支持嵌套循环/while；
-- callsite 目前只解析直接 `call`，PLT/内联调用有限；位置解析只适配 x86-64 Linux；
-- `local()` 只支持 DWARF exprloc，loclist 未实现；`DW_OP_fbreg` 需要可解析的
-  `DW_AT_frame_base`（CFA 情形按序言推 `rbp+16` / `rsp+bias`）；
-- 决策返回值 0/1/2/3 中，当前安装器只把 1 当拦截，UNKNOWN/VM_ERROR 按放行处理；
-- 真实程序上已确认的问题（由 `tests/benchmark` 复现）：
-  - 42945 的 caller 级 guard 会拦截所有 regex/rewrite 流量（over-block）；
-  - 93479 的 guard 返回 `-1` 但不写 `e->ip`，脚本请求会挂死；
-  - 111497 的环不变量补丁在正常流上无副作用，但真实触发流尚未构造出来。
+在 `demo/CVE-2026-15176` 的同轮交错压测中（`nginx 1.31.6`，3 轮 × 600 请求/路径，8 并发）：
+- **常规直通守卫（`/alias/file.txt`）**：总 CPU 增量在约 `0–1%` 噪声水平（`+5~15 µs/req`）；
+- **重计算压测守卫（256 次循环）**：VM 与纯 JS 守卫均可清晰测出 `+50~65 µs/req` 的逻辑增量；
+- **DSL 解析与编译**：中位数约 `28 ms`；CLI 端到端热安装约 `0.5 s`（受主机负载影响）。
 
-## 7. 仓库结构
+完整数据与压测方法见 [`PERFORMANCE.md`](PERFORMANCE.md) 与 [`demo/CVE-2026-15176/PERF-RESULTS.md`](demo/CVE-2026-15176/PERF-RESULTS.md)。
+
+---
+
+## 7. 当前限制
+
+- VM 保持只读语义，不支持 action writes（例如无法直接修改 `e->ip` / `e->status` 复刻内部错误路径，导致 `CVE-2026-93479` 挂死）；
+- `field()` 与 `local()` 依赖目标 ELF 携带 DWARF 调试信息；`local()` 当前仅支持 DWARF `exprloc`（暂不支持 `loclist`）；
+- `x86.py` 的 callsite/line 位置解析仅适配 x86-64 Linux，callsite 仅解析直接 `call`；
+- `tools/patch_fuzz/` 当前聚焦 HTTP / Nginx 场景（支持 `manifest.json` 4 个已采纳案例及自定义 Nginx Live 进程），尚未覆盖 PHP/Brotli 等非 HTTP 目标。
+
+---
+
+## 8. 仓库结构
 
 ```text
-runtime/dsl/
-  parser.py          JSON DSL 解析（behavior 为 C 函数）
-  vm.py              DSL → VM 字节码
-  resolve.py         符号/地址/global/field/local 解析
-  x86.py             x86-64 callsite/line 解析
-  dwarf_local.py     caller local 解析（含 frame base/CFA）
-  dwarf_types.py     结构体成员名 → 偏移（嵌套、typedef、位域）
-  vm_run.py          Frida 安装器
-  patches/           20 个 CVE JSON 补丁
-  patches_narrow/    降低 over-block 的收窄变体（可选启用）
-  patches_alt/       93479 旧粒度变体（legacy，仅参考）
-  patches_fine/      93479 旧细粒度变体（legacy，仅参考）
+runtime/
+  vm.c                 基于 libebpf 的 Shadow VM 与 hash map 封装
+  autoshield.h         VM ABI、指令与辅助函数定义
+  dsl/
+    parser.py          JSON DSL 解析器（受限 C 函数子集）
+    vm.py              DSL → eBPF 字节码编译器
+    resolve.py         符号/地址/global/field/local 解析
+    x86.py             x86-64 callsite / 源码行解析
+    dwarf_local.py     DWARF caller 局部变量解析
+    dwarf_types.py     DWARF 结构体成员名 → 偏移解析
+    vm_run.py          Frida 热补丁安装器
+    patches/           20 个 CVE JSON DSL 补丁
+    patches_narrow/    收窄误拦的变体补丁
+    patches_alt/       历史对照变体（参考）
+    patches_fine/      历史细粒度变体（参考）
+  frida/               Frida native bridge 构建与符号解析
 
-runtime/vm.c         Shadow VM
-runtime/frida/       Frida bridge/build/symbols
-tests/               DSL/VM 单元测试
-tests/benchmark/     以真实 baseline/reference 行为为准的 nginx benchmark
-tools/               性能与同步工具
+third_party/libebpf/   用户态 eBPF VM、校验器与 map 实现
+
+tools/
+  patch_fuzz/          双进程（P0 vs P1）PoC + 补丁自动功能 Fuzz 模块
+    mutator.py         基于 PoC、nginx.conf 与 DSL AST 的语料生成器
+    runner.py          双进程执行器（含基线自愈与 Live 遥测）及差分 Oracle
+    __main__.py        CLI 入口（Benchmark 模式 & Live 模式）
+  bench_http_load.py   HTTP 压测工具
+
+demo/
+  CVE-2026-15176/      Nginx 实时热补丁 + Phase B2 自动 Fuzz + Phase D 性能分解 Demo
+
+tests/
+  test_dsl*.py         DSL / VM / DWARF / x86 单元测试
+  test_libebpf_vm.py   libebpf VM 单元测试
+  test_patch_fuzz.py   双进程自动 Fuzz 单元测试与回环集成测试
+  benchmark/           以真实二进制行为为基准的 Nginx benchmark（manifest.json）
 ```
